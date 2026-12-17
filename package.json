@@ -1,0 +1,24 @@
+{
+  "name": "earth-ops",
+  "version": "1.0.0",
+  "description": "Live 60fps 3D Globe Telemetry Terminal with 5 real-time public feeds, 100k+ instant filter, Retina HD kitty/Ghostty graphics, and built-in MCP co-pilot — built with tui-sdk.dev and scriptc.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "node src/app.ts",
+    "demo": "node src/app.ts --demo",
+    "check": "tui check src/app.ts",
+    "build": "tui build src/app.ts -o earth-ops",
+    "test": "node --test test/*.test.ts",
+    "record": "node scripts/capture-demo.ts && python3 scripts/render-demo.py"
+  },
+  "dependencies": {
+    "tui": "^0.5.2"
+  },
+  "devDependencies": {
+    "scriptc": "^0.5.2"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
