@@ -162,18 +162,20 @@ function countCategories(state: EarthOpsState): {
   return { quakes, hazards, flights, orbits, cables }
 }
 
-function feedStatusToken(status: EarthOpsState["liveFeeds"]["status"]): {
+function feedStatusToken(feeds: EarthOpsState["liveFeeds"]): {
   label: string
   style: StyleInput
 } {
-  if (status === "live") {
-    return { label: "● 5 LIVE", style: FEED_LIVE_STYLE }
-  }
-  if (status === "syncing") {
+  if (feeds.status === "syncing") {
     return { label: "◌ SYNC", style: FEED_SYNC_STYLE }
   }
-  if (status === "partial") {
-    return { label: "◐ PARTIAL", style: FEED_PARTIAL_STYLE }
+  const total = feeds.feedsTotal > 0 ? feeds.feedsTotal : 5
+  const ok = Math.max(0, Math.min(total, feeds.feedsOk))
+  if (ok === total) {
+    return { label: `● ${ok}/${total} LIVE`, style: FEED_LIVE_STYLE }
+  }
+  if (ok > 0) {
+    return { label: `◐ ${ok}/${total} LIVE`, style: FEED_PARTIAL_STYLE }
   }
   return { label: "○ SIM", style: FEED_SIM_STYLE }
 }
@@ -200,10 +202,11 @@ export function drawTopBar(frame: Frame, rect: Rect, state: EarthOpsState): void
   const y = rect.y
   const rightEdge = rect.x + rect.columns
 
-  // Right segment: live UTC clock + FPS
+  // Right segment: live UTC clock + honest measured FPS
   const clockStr = formatUtcClock(state.utcOffsetSec, state.elapsedMs)
-  const measuredFps = frame.fps > 0 ? Math.min(99, Math.round(frame.fps)) : 60
-  const fpsStr = `${measuredFps} FPS`
+  const measured = Math.round(frame.fps)
+  const fpsStr = measured > 0 ? `${measured} FPS` : "-- FPS"
+  const fpsStyle = measured > 0 ? FPS_STYLE : FEED_SIM_STYLE
   const rightFull = `${clockStr} · ${fpsStr}`
   const rightShort = fpsStr
 
@@ -215,11 +218,11 @@ export function drawTopBar(frame: Frame, rect: Rect, state: EarthOpsState): void
     let rx = rightX
     rx = text(frame, rx, y, clockStr, CLOCK_STYLE, rect)
     rx = text(frame, rx, y, " · ", SEP_STYLE, rect)
-    text(frame, rx, y, fpsStr, FPS_STYLE, rect)
+    text(frame, rx, y, fpsStr, fpsStyle, rect)
   } else if (rect.columns >= widthOf(rightShort) + 14) {
     rightWidth = widthOf(rightShort) + 1
     rightX = rightEdge - rightWidth
-    text(frame, rightX, y, fpsStr, FPS_STYLE, rect)
+    text(frame, rightX, y, fpsStr, fpsStyle, rect)
   }
 
   // Left segment: Brand + mode pill + [DEMO] / [MCP LIVE] + Feed Status & NOAA Kp badge
@@ -273,7 +276,7 @@ export function drawTopBar(frame: Frame, rect: Rect, state: EarthOpsState): void
   }
 
   const feeds = state.liveFeeds
-  const statusInfo = feedStatusToken(feeds.status)
+  const statusInfo = feedStatusToken(feeds)
   if (lx + widthOf(statusInfo.label) + 1 < leftLimit) {
     lx += 1
     lx = text(frame, lx, y, statusInfo.label, statusInfo.style, leftRect)
@@ -281,11 +284,11 @@ export function drawTopBar(frame: Frame, rect: Rect, state: EarthOpsState): void
 
   const kpNum = feeds.kpIndex.toFixed(1)
   const kpFull =
-    feeds.status === "live" || feeds.status === "partial"
+    feeds.noaaLive || feeds.status === "live" || feeds.status === "partial"
       ? `Kp ${kpNum} ${feeds.kpLabel || "QUIET"}`
       : `Kp ${kpNum}`
   const kpShort = `Kp ${kpNum}`
-  const kpStyle = kpBadgeStyle(feeds.kpIndex, feeds.status === "simulated")
+  const kpStyle = kpBadgeStyle(feeds.kpIndex, !feeds.noaaLive)
   if (feeds.status !== "syncing") {
     if (lx + widthOf(kpFull) + 1 < leftLimit) {
       lx += 1

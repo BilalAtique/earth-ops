@@ -1,4 +1,4 @@
-import type { EventCategory, GlobeEvent } from "../types.ts"
+import type { EventCategory, GlobeEvent, TrackObservation } from "../types.ts"
 
 export interface GlobeEventInit {
   id: string
@@ -26,11 +26,13 @@ export interface GlobeEventInit {
   headingDeg?: number | undefined
   aircraftType?: string | undefined
   squawk?: string | undefined
+  trackPoints?: TrackObservation[] | undefined
+  metricUnit?: string | undefined
   history: number[]
 }
 
 /**
- * Constructs a `GlobeEvent` with all 26 properties in the exact interface order from `types.ts`
+ * Constructs a `GlobeEvent` with all 28 properties in the exact interface order from `types.ts`
  * so every event shares one monomorphic hidden class (zero SC6014 warnings).
  */
 export function makeGlobeEvent(init: GlobeEventInit): GlobeEvent {
@@ -60,6 +62,8 @@ export function makeGlobeEvent(init: GlobeEventInit): GlobeEvent {
     headingDeg: init.headingDeg,
     aircraftType: init.aircraftType,
     squawk: init.squawk,
+    trackPoints: init.trackPoints,
+    metricUnit: init.metricUnit,
     history: init.history,
   }
 }
@@ -117,17 +121,20 @@ export interface GeodesicMetrics {
   label: string
 }
 
-/** Computes great-circle distance, nautical miles, Mach 0.84 flight time, and optical-fiber RTT between two events. */
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`
+}
+
+/** Computes great-circle distance, nautical miles, Mach 0.84 flight time, and 1-way optical-fiber latency estimate between two events. */
 export function geodesicMetrics(a: GlobeEvent, b: GlobeEvent): GeodesicMetrics {
   const distKm = haversineKm(a.lat, a.lon, b.lat, b.lon)
   const distNm = distKm / 1.852
   const flightHours = distKm / 905
-  const fiberMs = (distKm / 200) * 1.05
+  const fiberMs = Math.round(((distKm / 200) * 1.05) * 10) / 10
   const totalMinutes = Math.round(flightHours * 60)
   const hours = Math.floor(totalMinutes / 60)
   const mins = totalMinutes % 60
-  const minsStr = mins < 10 ? `0${mins}` : `${mins}`
-  const label = `${formatIntWithCommas(distKm)} km · ${hours}h ${minsStr}m · ${fiberMs.toFixed(1)} ms`
+  const label = `${formatIntWithCommas(distKm)} km · ${hours}h ${pad2(mins)}m · ~${fiberMs.toFixed(1)}ms 1-way`
   return {
     distKm,
     distNm,
@@ -135,6 +142,15 @@ export function geodesicMetrics(a: GlobeEvent, b: GlobeEvent): GeodesicMetrics {
     fiberMs,
     label,
   }
+}
+
+/** Formats the compact globe geodesic badge using the exact same `geodesicMetrics` values as the inspector. */
+export function formatCompactGeodesicBadge(a: GlobeEvent, b: GlobeEvent): string {
+  const metrics = geodesicMetrics(a, b)
+  const totalMinutes = Math.round(metrics.flightHours * 60)
+  const hours = Math.floor(totalMinutes / 60)
+  const mins = totalMinutes % 60
+  return `⟷ ${formatIntWithCommas(metrics.distKm)} km · ${hours}h${pad2(mins)}m · ~${metrics.fiberMs.toFixed(1)}ms`
 }
 
 /** Projects a forward destination coordinate along an initial compass bearing (degrees) and surface distance (km). */
@@ -515,6 +531,7 @@ export function createInitialGlobeEvents(seed: number): GlobeEvent[] {
         metricLabel: `M${q.mag.toFixed(1)} · ${q.depthKm}km`,
         detail: `USGS seismic trigger · depth ${q.depthKm} km · Mw ${q.mag.toFixed(1)}`,
         tsunami: false,
+        metricUnit: "Mw",
         history: buildHistory(rng, q.mag, 0.45),
       }),
     )
@@ -535,6 +552,7 @@ export function createInitialGlobeEvents(seed: number): GlobeEvent[] {
         severity: h.severity,
         metricLabel: h.metricLabel,
         detail: h.detail,
+        metricUnit: h.metricLabel.startsWith("STORM") ? "kt" : undefined,
         history: buildHistory(rng, h.severity, 0.35),
       }),
     )
@@ -562,6 +580,7 @@ export function createInitialGlobeEvents(seed: number): GlobeEvent[] {
         destCode: f.destCode,
         progress: f.progress0,
         speed: f.routeRate,
+        metricUnit: "kt",
         history: buildHistory(rng, f.knots, 18),
       }),
     )
@@ -589,6 +608,7 @@ export function createInitialGlobeEvents(seed: number): GlobeEvent[] {
         periodSec: o.periodSec,
         visibility: o.id === "orbit-iss" ? "DAYLIGHT" : undefined,
         footprintKm: o.id === "orbit-iss" ? 2200 : undefined,
+        metricUnit: "km/s",
         history: buildHistory(rng, o.velKms * 10, 1.4),
       }),
     )
@@ -612,6 +632,7 @@ export function createInitialGlobeEvents(seed: number): GlobeEvent[] {
         destLat: c.destLat,
         destLon: c.destLon,
         destCode: c.destCode,
+        metricUnit: "Tbps",
         history: buildHistory(rng, c.tbps, c.tbps * 0.08),
       }),
     )

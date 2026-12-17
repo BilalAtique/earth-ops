@@ -12,13 +12,14 @@ import {
   truncate,
   updateImage,
 } from "tui"
-import { haversineKm } from "../data/telemetry.ts"
+import { formatCompactGeodesicBadge } from "../data/telemetry.ts"
 import {
   CATEGORY_COLOR,
   type EarthOpsActions,
   type EarthOpsState,
   type GlobeEvent,
   type TelemetryCategory,
+  type TrackObservation,
   type VisualMode,
 } from "../types.ts"
 import {
@@ -114,11 +115,13 @@ const RETICLE_GLYPH_STYLE: StyleInput = { fg: "#22d3ee", bg: "#07111e", bold: tr
 const RETICLE_LABEL_STYLE: StyleInput = { fg: "#f0f9ff", bg: "#07111e", bold: true }
 const RULER_BADGE_GLYPH_STYLE: StyleInput = { fg: "#ecfdf5", bg: "#061a17", bold: true }
 const RULER_BADGE_TEXT_STYLE: StyleInput = { fg: "#34d399", bg: "#061a17", bold: true }
-const RULER_PIN_A_STYLE: StyleInput = { fg: "#ecfdf5", bg: "#059669", bold: true }
+const RULER_PIN_STYLE: StyleInput = { fg: "#ecfdf5", bg: "#059669", bold: true }
 const THEATER_CARD_TITLE_STYLE: StyleInput = { fg: "#f0f9ff", bg: "#07111e", bold: true }
 const THEATER_CARD_META_STYLE: StyleInput = { fg: "#94a3b8", bg: "#07111e" }
 const THEATER_CARD_KEY_STYLE: StyleInput = { fg: "#38bdf8", bg: "#07111e", bold: true }
 const CITY_LABEL_STYLE: StyleInput = { fg: "#67e8f9", bg: "#070e18", dim: true }
+const CITY_LABEL_DIM_STYLE: StyleInput = { fg: "#334155", bg: "#070e18", dim: true }
+const TRACK_TIME_STYLE: StyleInput = { fg: "#fdba74", bg: "#070e18", dim: true }
 
 const DOT_QUAKE_ON: StyleInput = { fg: CATEGORY_COLOR.quake, bg: "#070e18", bold: true }
 const DOT_HAZARD_ON: StyleInput = { fg: CATEGORY_COLOR.hazard, bg: "#070e18", bold: true }
@@ -141,11 +144,12 @@ const MODE_UPPER_LABELS: Record<VisualMode, string> = {
   radar: "RADAR",
 }
 
-// Module-level zero-allocation RGB telemetry glow buffers (grown only when pixel count increases).
+// Module-level zero-allocation RGB telemetry glow buffers + thermal contrast mask (grown only when pixel count increases).
 let glowCapacity = 0
 let glowR = new Float32Array(0)
 let glowG = new Float32Array(0)
 let glowB = new Float32Array(0)
+let contrastMask = new Uint8Array(0)
 
 // Cached HD Retina tui Image + reusable RGBA backing buffer.
 let hdImage: Image | null = null
@@ -202,19 +206,26 @@ let sMoonV = 0.69
 let sMoonCosPhase = 1
 let sMoonSinPhase = 0
 
-// Frame-level locked-target & Geodesic Ruler state produced by `prepareGlobeFrame` and consumed by `drawGlobe`.
+// Frame-level locked-target, storm-track, & Geodesic Ruler state produced by `prepareGlobeFrame` and consumed by `drawGlobe`.
 let sSelectedEvent: GlobeEvent | null = null
 let sLockedHasAnchor = false
 let sLockedPx = 0
 let sLockedPy = 0
 let sRulerActive = false
-let sRulerDistKm = 0
+let sRulerBadgeText = ""
 let sRulerMidVisible = false
 let sRulerMidPx = 0
 let sRulerMidPy = 0
 let sRulerPinAVisible = false
 let sRulerPinAPx = 0
 let sRulerPinAPy = 0
+let sRulerPinBVisible = false
+let sRulerPinBPx = 0
+let sRulerPinBPy = 0
+let sTrackOriginVisible = false
+let sTrackOriginPx = 0
+let sTrackOriginPy = 0
+let sTrackOriginLabel = ""
 
 // Reusable scratch projection object for telemetry & hub overlays.
 const proj: ProjectedPoint = {
@@ -234,10 +245,14 @@ function ensureGlowBuffers(needed: number): void {
     glowR = new Float32Array(needed)
     glowG = new Float32Array(needed)
     glowB = new Float32Array(needed)
+    contrastMask = new Uint8Array(needed)
   }
   glowR.fill(0, 0, needed)
   glowG.fill(0, 0, needed)
   glowB.fill(0, 0, needed)
+  if (sMode === 2) {
+    contrastMask.fill(0, 0, needed)
+  }
 }
 
 function projectAt(wx: number, wy: number, wz: number): boolean {
@@ -322,6 +337,38 @@ function paintGlow(px: number, py: number, r: number, g: number, b: number): voi
   }
   if (b > cb) {
     glowB[idx] = b > 1.6 ? 1.6 : b
+  }
+}
+
+/** Marks a 1-pixel dark outer contrast halo (`1`) around a high-contrast core stroke (`2`) for thermal mode. */
+function markThermalContrast(px: number, py: number): void {
+  const col = Math.floor(px)
+  const row = Math.floor(py)
+  if (col < 0 || row < 0 || col >= sWidth || row >= sHeight) {
+    return
+  }
+  const idx = row * sWidth + col
+  contrastMask[idx] = 2
+  const minR = row > 0 ? row - 1 : 0
+  const maxR = row + 1 < sHeight ? row + 1 : sHeight - 1
+  const minC = col > 0 ? col - 1 : 0
+  const maxC = col + 1 < sWidth ? col + 1 : sWidth - 1
+  for (let rr = minR; rr <= maxR; rr++) {
+    const base = rr * sWidth
+    for (let cc = minC; cc <= maxC; cc++) {
+      const nIdx = base + cc
+      if (contrastMask[nIdx] === 0) {
+        contrastMask[nIdx] = 1
+      }
+    }
+  }
+}
+
+/** Paints a tactical reticle stroke with automatic dark contrast halo when in thermal mode. */
+function paintReticlePixel(px: number, py: number, r: number, g: number, b: number): void {
+  paintGlow(px, py, r, g, b)
+  if (sMode === 2) {
+    markThermalContrast(px, py)
   }
 }
 
@@ -726,20 +773,28 @@ function shade(x: number, y: number, time: number): number {
   const grid = sShowGrid ? graticuleIntensity(lat, lon) : 0
 
   if (sMode === 1) {
-    // NIGHT-OPS: dark obsidian ocean (#050a14), slate continents (#0c1729), razor cyan coastlines.
+    // NIGHT-OPS: razor-thin 1px laser-etched cyan contour coastlines on obsidian oceans (#040812) & slate continents (#0a1322).
     const landRaw = landAt(lat, lon)
-    const land = smoothstep(0.45, 0.55, landRaw)
-    const coast = smoothstep(0.12, 0.78, coastEdgeAt(lat, lon))
-    const shadeFactor = 0.65 + 0.35 * z
+    const nearCoast = landRaw > 0.04 && landRaw < 0.96
+    const micro = nearCoast ? (noise3(px * 18.0, py * 18.0, pz * 18.0) - 0.5) * 0.06 : 0
+    const lVal = landRaw + micro
+    const land = smoothstep(0.47, 0.53, lVal)
+    const shadeFactor = 0.68 + 0.32 * z
 
-    let outR = (0.02 + land * 0.032) * shadeFactor
-    let outG = (0.039 + land * 0.056) * shadeFactor
-    let outB = (0.078 + land * 0.095) * shadeFactor
+    let outR = (0.016 + land * 0.024) * shadeFactor
+    let outG = (0.031 + land * 0.044) * shadeFactor
+    let outB = (0.071 + land * 0.063) * shadeFactor
 
-    // Glowing cyan coastlines.
-    outR += coast * 0.08
-    outG += coast * 0.68
-    outB += coast * 0.85
+    if (nearCoast) {
+      const dist = Math.abs(lVal - 0.5)
+      const dCore = dist / 0.045
+      const dHalo = dist / 0.14
+      const crispLine = Math.exp(-(dCore * dCore))
+      const softHalo = Math.exp(-(dHalo * dHalo)) * 0.22
+      outR += crispLine * 0.22
+      outG += crispLine * 0.68 + softHalo * 0.25
+      outB += crispLine * 0.88 + softHalo * 0.4
+    }
 
     // Crisp pinpoint tactical city nodes in night-ops when nightLights enabled (strictly masked to land).
     if (sShowNightLights && land > 0.42) {
@@ -855,8 +910,24 @@ function shade(x: number, y: number, time: number): number {
     outG *= sphereShade
     outB *= sphereShade
 
-    // Subtle coast outline + incandescent white-hot telemetry overlays.
+    // Subtle coast outline + incandescent white-hot telemetry overlays + dark contrast halo on reticle/footprint.
     const rim = (1 - z) ** 2.6
+    const cm = contrastMask[idx]!
+    if (cm === 2) {
+      // Crisp high-contrast cyan-white tactical reticle / ISS footprint over dark backing (#08101c).
+      return rgb(
+        0.03 + gr * 0.88,
+        0.06 + gg * 0.96,
+        0.11 + gb * 1.0,
+      )
+    }
+    if (cm === 1) {
+      // 1-pixel dark outer contrast stroke (#08101c halo, darkening hotspot by 0.35x).
+      outR = outR * 0.35 + 0.012
+      outG = outG * 0.35 + 0.022
+      outB = outB * 0.35 + 0.042
+      return rgb(outR, outG, outB)
+    }
     const hotOverlay = Math.max(gr, Math.max(gg, gb))
     outR += coast * 0.16 + rim * 0.45 + grid * 0.28 + gr * 0.7 + hotOverlay * 0.55
     outG += coast * 0.12 + rim * 0.12 + grid * 0.18 + gg * 0.7 + hotOverlay * 0.48
@@ -1154,21 +1225,28 @@ function shade(x: number, y: number, time: number): number {
 }
 
 /** Projects a geodesic ring on the 3D sphere around unit point (ex, ey, ez). */
-function rasterizeQuakeEvent(ev: GlobeEvent, time: number, index: number, tier: number): void {
+function rasterizeQuakeEvent(
+  ev: GlobeEvent,
+  time: number,
+  index: number,
+  tier: number,
+  bgScale: number,
+): void {
   const ex = unitX(ev.lat, ev.lon)
   const ey = unitY(ev.lat)
   const ez = unitZ(ev.lat, ev.lon)
   const severe = smoothstep(4.5, 7.2, ev.severity)
+  const scale = tier === 2 ? 1 : bgScale
 
   // Center epicenter beacon.
   if (projectAt(ex * 1.006, ey * 1.006, ez * 1.006) && proj.depth > 0.02) {
     if (tier === 0) {
-      paintGlow(proj.px, proj.py, 0.14, 0.05, 0.05)
+      paintGlow(proj.px, proj.py, 0.14 * scale, 0.05 * scale, 0.05 * scale)
       return
     }
     const pulse = 0.85 + 0.22 * Math.sin(time * 5.2 + index * 1.3)
-    const dotGain = tier === 2 ? 1.15 : 0.72
-    const halo = tier === 2 ? 0.45 : 0.18
+    const dotGain = (tier === 2 ? 1.15 : 0.72) * scale
+    const halo = (tier === 2 ? 0.45 : 0.18) * scale
     splatBeacon(
       proj.px,
       proj.py,
@@ -1204,7 +1282,7 @@ function rasterizeQuakeEvent(ev: GlobeEvent, time: number, index: number, tier: 
 
   const magScale = Math.max(0.032, 0.032 + Math.max(0, ev.severity - 3.8) * 0.03)
   const ringCount = tier === 2 ? 2 : 1
-  const ringGain = tier === 2 ? 0.98 : 0.34
+  const ringGain = (tier === 2 ? 0.98 : 0.34) * scale
 
   for (let ringIdx = 0; ringIdx < ringCount; ringIdx++) {
     const phase = (time * 0.58 + index * 0.31 + ringIdx * 0.5) % 1
@@ -1233,22 +1311,163 @@ function rasterizeQuakeEvent(ev: GlobeEvent, time: number, index: number, tier: 
   }
 }
 
-/** Projects a fiery orange-amber animated rotating cyclone spiral + volcanic thermal pulse on the 3D sphere. */
-function rasterizeHazardEvent(ev: GlobeEvent, time: number, index: number, tier: number): void {
+function formatTrackTimestamp(iso: string): string {
+  // Compact UTC tag from ISO-8601 string (e.g. "2026-12-14T06:00:00Z" -> "12/14 06Z").
+  if (iso.length >= 13 && iso[4] === "-" && iso[7] === "-") {
+    const mm = iso.slice(5, 7)
+    const dd = iso.slice(8, 10)
+    const hh = iso.slice(11, 13)
+    return `${mm}/${dd} ${hh}Z`
+  }
+  return iso.slice(0, 10)
+}
+
+/** Projects a locked NASA hazard's observed historical track curve as a sleek dashed fiery-amber 3D polyline + observation nodes. */
+function rasterizeHazardTrack(
+  ev: GlobeEvent,
+  track: readonly TrackObservation[],
+  time: number,
+): void {
+  const count = track.length
+  if (count < 2) {
+    return
+  }
+
+  // Render spherical geodesic dashed segments between consecutive historical observations.
+  let dashCounter = 0
+  for (let k = 0; k < count - 1; k++) {
+    const p0 = track[k]
+    const p1 = track[k + 1]
+    if (!p0 || !p1) {
+      continue
+    }
+    const ax = unitX(p0.lat, p0.lon)
+    const ay = unitY(p0.lat)
+    const az = unitZ(p0.lat, p0.lon)
+    const bx = unitX(p1.lat, p1.lon)
+    const by = unitY(p1.lat)
+    const bz = unitZ(p1.lat, p1.lon)
+    const dot = Math.max(-1, Math.min(1, ax * bx + ay * by + az * bz))
+    const angle = Math.acos(dot)
+    const sinAngle = Math.sin(angle)
+    if (sinAngle <= 0.0005) {
+      continue
+    }
+
+    const segSteps = Math.max(8, Math.round(angle * sRadius * 2.8))
+    const baseProgress = k / (count - 1)
+    const segSpan = 1 / (count - 1)
+    for (let s = 0; s <= segSteps; s++) {
+      dashCounter += 1
+      if (dashCounter % 6 >= 4) {
+        continue
+      }
+      const t = s / segSteps
+      const wa = Math.sin((1 - t) * angle) / sinAngle
+      const wb = Math.sin(t * angle) / sinAngle
+      const wx = (wa * ax + wb * bx) * 1.007
+      const wy = (wa * ay + wb * by) * 1.007
+      const wz = (wa * az + wb * bz) * 1.007
+      if (projectAt(wx, wy, wz) && proj.depth > 0.015) {
+        const trackProg = baseProgress + t * segSpan
+        const gain = 0.56 + trackProg * 0.52
+        paintArc(proj.px, proj.py, 1.08 * gain, 0.56 * gain, 0.14 * gain)
+      }
+    }
+  }
+
+  // Final connector from last track point into active Coriolis spiral eye if distinct.
+  const lastObs = track[count - 1]
+  if (lastObs) {
+    const ax = unitX(lastObs.lat, lastObs.lon)
+    const ay = unitY(lastObs.lat)
+    const az = unitZ(lastObs.lat, lastObs.lon)
+    const bx = unitX(ev.lat, ev.lon)
+    const by = unitY(ev.lat)
+    const bz = unitZ(ev.lat, ev.lon)
+    const dot = Math.max(-1, Math.min(1, ax * bx + ay * by + az * bz))
+    const angle = Math.acos(dot)
+    const sinAngle = Math.sin(angle)
+    if (sinAngle > 0.001) {
+      const segSteps = Math.max(6, Math.round(angle * sRadius * 2.8))
+      for (let s = 0; s <= segSteps; s++) {
+        if (s % 5 >= 3) {
+          continue
+        }
+        const t = s / segSteps
+        const wa = Math.sin((1 - t) * angle) / sinAngle
+        const wb = Math.sin(t * angle) / sinAngle
+        const wx = (wa * ax + wb * bx) * 1.007
+        const wy = (wa * ay + wb * by) * 1.007
+        const wz = (wa * az + wb * bz) * 1.007
+        if (projectAt(wx, wy, wz) && proj.depth > 0.015) {
+          paintArc(proj.px, proj.py, 1.12, 0.62, 0.18)
+        }
+      }
+    }
+  }
+
+  // Small fiery-amber observation nodes at each historical timestamped coordinate.
+  for (let k = 0; k < count; k++) {
+    const obs = track[k]
+    if (!obs) {
+      continue
+    }
+    const ox = unitX(obs.lat, obs.lon)
+    const oy = unitY(obs.lat)
+    const oz = unitZ(obs.lat, obs.lon)
+    if (projectAt(ox * 1.008, oy * 1.008, oz * 1.008) && proj.depth > 0.018) {
+      const frac = count > 1 ? k / (count - 1) : 1
+      const pulse = 0.88 + 0.14 * Math.sin(time * 3.8 - k * 0.7)
+      const gain = (0.72 + frac * 0.42) * pulse
+      paintGlow(proj.px, proj.py, 1.18 * gain, 0.84 * gain, 0.36 * gain)
+      if (sRadius > 44) {
+        const nr = 0.96 * gain
+        const ng = 0.52 * gain
+        const nb = 0.16 * gain
+        paintGlow(proj.px - 1, proj.py, nr, ng, nb)
+        paintGlow(proj.px + 1, proj.py, nr, ng, nb)
+        paintGlow(proj.px, proj.py - 1, nr, ng, nb)
+        paintGlow(proj.px, proj.py + 1, nr, ng, nb)
+      }
+      if (k === 0 && obs.timeUtc.length > 0 && proj.px >= 0 && proj.px < sWidth && proj.py >= 0 && proj.py < sHeight) {
+        sTrackOriginVisible = true
+        sTrackOriginPx = proj.px
+        sTrackOriginPy = proj.py
+        sTrackOriginLabel = formatTrackTimestamp(obs.timeUtc)
+      }
+    }
+  }
+}
+
+/** Projects a fiery orange-amber animated rotating cyclone spiral + volcanic thermal pulse + historical storm track on the 3D sphere. */
+function rasterizeHazardEvent(
+  ev: GlobeEvent,
+  time: number,
+  index: number,
+  tier: number,
+  bgScale: number,
+): void {
   const ex = unitX(ev.lat, ev.lon)
   const ey = unitY(ev.lat)
   const ez = unitZ(ev.lat, ev.lon)
+  const isSelected = tier === 2
+  const scale = isSelected ? 1 : bgScale
+
+  // Real historical NASA storm track leading straight into the active Coriolis spiral (locked hazard).
+  if (isSelected && ev.trackPoints !== undefined && ev.trackPoints.length >= 2) {
+    rasterizeHazardTrack(ev, ev.trackPoints, time)
+  }
 
   // Center thermal eye / volcanic vent beacon.
   if (projectAt(ex * 1.006, ey * 1.006, ez * 1.006) && proj.depth > 0.02) {
     if (tier === 0) {
-      paintGlow(proj.px, proj.py, 0.14, 0.07, 0.02)
+      paintGlow(proj.px, proj.py, 0.14 * scale, 0.07 * scale, 0.02 * scale)
       return
     }
-    const isSelected = tier === 2
     const pulse = 0.86 + 0.22 * Math.sin(time * 5.8 + index * 1.15)
-    const dotGain = isSelected ? 1.24 : 0.8
-    const halo = isSelected ? 0.5 : 0.2
+    const dotGain = (isSelected ? 1.24 : 0.8) * scale
+    const halo = (isSelected ? 0.5 : 0.2) * scale
     const cr = (isSelected ? 1.18 : 1.0) * dotGain * pulse
     const cg = (isSelected ? 0.68 : 0.48) * dotGain * pulse
     const cb = (isSelected ? 0.28 : 0.14) * dotGain * pulse
@@ -1258,8 +1477,6 @@ function rasterizeHazardEvent(ev: GlobeEvent, time: number, index: number, tier:
   if (tier === 0) {
     return
   }
-
-  const isSelected = tier === 2
 
   // Orthonormal tangent basis (t1, t2) on the curved 3D unit sphere around hazard epicenter.
   let t1x = 0
@@ -1288,7 +1505,7 @@ function rasterizeHazardEvent(ev: GlobeEvent, time: number, index: number, tier:
 
   // 1. Two animated rotating curved geodesic cyclone spiral arms in fiery orange-amber (1.0, 0.48, 0.14).
   const spiralSteps = isSelected ? 24 : 15
-  const spiralGain = isSelected ? 1.12 : 0.56
+  const spiralGain = (isSelected ? 1.12 : 0.56) * scale
   for (let arm = 0; arm < 2; arm++) {
     const baseAngle = time * 1.95 * spinDir + index * 1.37 + arm * Math.PI
     for (let s = 1; s <= spiralSteps; s++) {
@@ -1322,7 +1539,7 @@ function rasterizeHazardEvent(ev: GlobeEvent, time: number, index: number, tier:
   const pulseAng = 0.012 + pulsePhase * maxAng * 0.92
   const cosP = Math.cos(pulseAng)
   const sinP = Math.sin(pulseAng)
-  const pulseFade = (1 - pulsePhase) * (1 - pulsePhase * 0.35) * (isSelected ? 0.95 : 0.38)
+  const pulseFade = (1 - pulsePhase) * (1 - pulsePhase * 0.35) * (isSelected ? 0.95 : 0.38) * scale
   const pulseSteps = Math.max(18, Math.round(pulseAng * sRadius * 7.0))
   const pr = 1.0 * pulseFade
   const pg = 0.48 * pulseFade
@@ -1343,23 +1560,28 @@ function rasterizeHazardEvent(ev: GlobeEvent, time: number, index: number, tier:
 }
 
 /** Projects an elevated great-circle flight corridor, glowing contrail wake, live ADS-B heading vector, and aircraft beacon. */
-function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void {
+function rasterizeFlightEvent(
+  ev: GlobeEvent,
+  time: number,
+  tier: number,
+  bgScale: number,
+): void {
   const ax = unitX(ev.lat, ev.lon)
   const ay = unitY(ev.lat)
   const az = unitZ(ev.lat, ev.lon)
   const progress = Math.max(0, Math.min(1, ev.progress ?? 0.5))
   const aircraftAlt = eventAltitudeScale(ev)
   const isLiveAdsb = ev.liveSource === true
+  const isSelected = tier === 2
+  const scale = isSelected ? 1 : bgScale
 
   // Filtered-out flight: ultra-faint anchor dot only so filtered networks clear the globe.
   if (tier === 0) {
     if (projectAt(ax * aircraftAlt, ay * aircraftAlt, az * aircraftAlt)) {
-      paintGlow(proj.px, proj.py, 0.12, 0.09, 0.03)
+      paintGlow(proj.px, proj.py, 0.12 * scale, 0.09 * scale, 0.03 * scale)
     }
     return
   }
-
-  const isSelected = tier === 2
 
   // Compute real 3D spherical heading tangent vector H for live ADS-B aircraft with headingDeg.
   let hasHeadingVec = false
@@ -1389,7 +1611,7 @@ function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void 
     // Sleek trailing ADS-B vector wake behind the live aircraft along -H.
     const wakeAng = isSelected ? 0.15 : 0.08
     const wakeSteps = Math.max(8, Math.round(wakeAng * sRadius * 2.8))
-    const wakePeak = isSelected ? 1.12 : 0.56
+    const wakePeak = (isSelected ? 1.12 : 0.56) * scale
     for (let s = 1; s <= wakeSteps; s++) {
       const u = s / wakeSteps
       const backA = u * wakeAng
@@ -1408,7 +1630,7 @@ function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void 
     // Crisp forward heading nose-vector needle along +H.
     const leadAng = isSelected ? 0.032 : 0.018
     const leadSteps = Math.max(3, Math.round(leadAng * sRadius * 2.5))
-    const leadPeak = isSelected ? 0.95 : 0.52
+    const leadPeak = (isSelected ? 0.95 : 0.52) * scale
     for (let s = 1; s <= leadSteps; s++) {
       const u = s / leadSteps
       const fwdA = u * leadAng
@@ -1435,8 +1657,8 @@ function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void 
     if (sinAngle > 0.001) {
       // Forward great-circle flight corridor from live aircraft position to destination.
       const steps = Math.max(16, Math.round(angle * sRadius * 2.2))
-      const arcBase = isSelected ? 0.62 : 0.18
-      const arcHead = isSelected ? 0.36 : 0.1
+      const arcBase = (isSelected ? 0.62 : 0.18) * scale
+      const arcHead = (isSelected ? 0.36 : 0.1) * scale
       for (let s = 1; s <= steps; s++) {
         const t = s / steps
         const wa = Math.sin((1 - t) * angle) / sinAngle
@@ -1457,7 +1679,8 @@ function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void 
       if (!hasHeadingVec) {
         const wakeSpan = Math.min(isSelected ? 0.36 : 0.2, angle * 0.6)
         const wakeSteps = Math.max(10, Math.round(wakeSpan * sRadius * 2.4))
-        const wakePeak = isLiveAdsb ? (isSelected ? 1.15 : 0.52) : isSelected ? 0.98 : 0.34
+        const wakePeak =
+          (isLiveAdsb ? (isSelected ? 1.15 : 0.52) : isSelected ? 0.98 : 0.34) * scale
         const wakeR = isLiveAdsb ? 1.18 : 1.05
         const wakeG = isLiveAdsb ? 0.96 : 0.84
         const wakeB = isLiveAdsb ? 0.54 : 0.28
@@ -1485,8 +1708,8 @@ function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void 
     const pulse = 0.86 + 0.2 * Math.sin(time * 6.5)
     if (isLiveAdsb) {
       // Live ADS-B aircraft: brighter warm amber-white nose glint.
-      const dotGain = isSelected ? 1.2 : 0.86
-      const halo = isSelected ? 0.46 : 0.2
+      const dotGain = (isSelected ? 1.2 : 0.86) * scale
+      const halo = (isSelected ? 0.46 : 0.2) * scale
       splatBeacon(
         proj.px,
         proj.py,
@@ -1496,8 +1719,8 @@ function rasterizeFlightEvent(ev: GlobeEvent, time: number, tier: number): void 
         halo,
       )
     } else {
-      const dotGain = isSelected ? 1.12 : 0.72
-      const halo = isSelected ? 0.42 : 0.14
+      const dotGain = (isSelected ? 1.12 : 0.72) * scale
+      const halo = (isSelected ? 0.42 : 0.14) * scale
       splatBeacon(
         proj.px,
         proj.py,
@@ -1557,7 +1780,11 @@ function rasterizeOrbitSurfaceFootprint(
     const ry = (uy * cosA + (t1y * ct + t2y * st) * sinA) * 1.005
     const rz = (uz * cosA + (t1z * ct + t2z * st) * sinA) * 1.005
     if (projectAt(rx, ry, rz) && proj.depth > 0.015) {
-      paintArc(proj.px, proj.py, 0.12 * breath, 0.88 * breath, 1.02 * breath)
+      if (sMode === 2) {
+        paintReticlePixel(proj.px, proj.py, 0.14 * breath, 0.92 * breath, 1.05 * breath)
+      } else {
+        paintArc(proj.px, proj.py, 0.12 * breath, 0.88 * breath, 1.02 * breath)
+      }
     }
   }
 
@@ -1624,21 +1851,26 @@ function rasterizeOrbitSurfaceFootprint(
 }
 
 /** Projects a full 3D inclined Keplerian orbital ring + comet trail + selected surface footprint & ground track. */
-function rasterizeOrbitEvent(ev: GlobeEvent, time: number, tier: number): void {
+function rasterizeOrbitEvent(
+  ev: GlobeEvent,
+  time: number,
+  tier: number,
+  bgScale: number,
+): void {
   const ux = unitX(ev.lat, ev.lon)
   const uy = unitY(ev.lat)
   const uz = unitZ(ev.lat, ev.lon)
   const alt = eventAltitudeScale(ev)
+  const isSelected = tier === 2
+  const scale = isSelected ? 1 : bgScale
 
   // Filtered-out orbit: ultra-faint satellite dot only.
   if (tier === 0) {
     if (projectAt(ux * alt, uy * alt, uz * alt)) {
-      paintGlow(proj.px, proj.py, 0.04, 0.11, 0.14)
+      paintGlow(proj.px, proj.py, 0.04 * scale, 0.11 * scale, 0.14 * scale)
     }
     return
   }
-
-  const isSelected = tier === 2
 
   // Construct unit orbital plane normal N such that U · N = 0 and inclination matches ev.inclinationDeg.
   const latRad = ev.lat * RADIANS
@@ -1673,8 +1905,8 @@ function rasterizeOrbitEvent(ev: GlobeEvent, time: number, tier: number): void {
   }
 
   // Elevated 3D Keplerian orbital ring + bright comet trail.
-  const ringGain = isSelected ? 0.85 : 0.23
-  const tailGain = isSelected ? 1.05 : 0.36
+  const ringGain = (isSelected ? 0.85 : 0.23) * scale
+  const tailGain = (isSelected ? 1.05 : 0.36) * scale
   const steps = Math.max(72, Math.round(sRadius * 3.8))
   for (let s = 0; s < steps; s++) {
     const theta = (s / steps) * TWO_PI
@@ -1708,8 +1940,8 @@ function rasterizeOrbitEvent(ev: GlobeEvent, time: number, tier: number): void {
   // Bright pulsing satellite core beacon at theta = 0.
   if (projectAt(ux * alt, uy * alt, uz * alt)) {
     const pulse = 0.86 + 0.22 * Math.sin(time * 5.8)
-    const dotGain = isSelected ? 1.15 : 0.78
-    const halo = isSelected ? 0.45 : 0.16
+    const dotGain = (isSelected ? 1.15 : 0.78) * scale
+    const halo = (isSelected ? 0.45 : 0.16) * scale
     splatBeacon(
       proj.px,
       proj.py,
@@ -1722,20 +1954,26 @@ function rasterizeOrbitEvent(ev: GlobeEvent, time: number, tier: number): void {
 }
 
 /** Projects a violet-magenta submarine cable great-circle surface arc with animated data pulses. */
-function rasterizeCableEvent(ev: GlobeEvent, time: number, index: number, tier: number): void {
+function rasterizeCableEvent(
+  ev: GlobeEvent,
+  time: number,
+  index: number,
+  tier: number,
+  bgScale: number,
+): void {
   const ax = unitX(ev.lat, ev.lon)
   const ay = unitY(ev.lat)
   const az = unitZ(ev.lat, ev.lon)
+  const isSelected = tier === 2
+  const scale = isSelected ? 1 : bgScale
 
   // Filtered-out cable: ultra-faint landing pin only.
   if (tier === 0) {
     if (projectAt(ax * 1.006, ay * 1.006, az * 1.006) && proj.depth > 0.02) {
-      paintGlow(proj.px, proj.py, 0.09, 0.04, 0.13)
+      paintGlow(proj.px, proj.py, 0.09 * scale, 0.04 * scale, 0.13 * scale)
     }
     return
   }
-
-  const isSelected = tier === 2
 
   if (ev.destLat !== undefined && ev.destLon !== undefined) {
     const bx = unitX(ev.destLat, ev.destLon)
@@ -1750,8 +1988,8 @@ function rasterizeCableEvent(ev: GlobeEvent, time: number, index: number, tier: 
       const packetSpeed = 0.24 + Math.min(0.35, ev.severity / 400_000)
       const p0 = (time * packetSpeed + index * 0.29) % 1
       const p1 = (p0 + 0.5) % 1
-      const arcGain = isSelected ? 0.88 : 0.27
-      const pulseGain = isSelected ? 1.05 : 0.42
+      const arcGain = (isSelected ? 0.88 : 0.27) * scale
+      const pulseGain = (isSelected ? 1.05 : 0.42) * scale
 
       for (let s = 0; s <= steps; s++) {
         const t = s / steps
@@ -1775,7 +2013,7 @@ function rasterizeCableEvent(ev: GlobeEvent, time: number, index: number, tier: 
       }
 
       // Landing station pins at both ends.
-      const pinGain = isSelected ? 1.05 : 0.42
+      const pinGain = (isSelected ? 1.05 : 0.42) * scale
       if (projectAt(ax * 1.006, ay * 1.006, az * 1.006) && proj.depth > 0.02) {
         splatBeacon(
           proj.px,
@@ -1801,7 +2039,14 @@ function rasterizeCableEvent(ev: GlobeEvent, time: number, index: number, tier: 
   }
 
   if (projectAt(ax * 1.006, ay * 1.006, az * 1.006) && proj.depth > 0.02) {
-    splatBeacon(proj.px, proj.py, 0.85, 0.48, 1.0, isSelected ? 0.4 : 0.12)
+    splatBeacon(
+      proj.px,
+      proj.py,
+      0.85 * scale,
+      0.48 * scale,
+      1.0 * scale,
+      (isSelected ? 0.4 : 0.12) * scale,
+    )
   }
 }
 
@@ -1811,16 +2056,33 @@ function projectEventAnchor(ev: GlobeEvent): boolean {
   return projectAt(unitX(ev.lat, ev.lon) * alt, unitY(ev.lat) * alt, unitZ(ev.lat, ev.lon) * alt)
 }
 
-/** Projects a blazing emerald-white elevated dashed 3D great-circle Geodesic Ruler arc (A <-> B) + [A] diamond marker. */
+/** Draws a crisp luminous emerald diamond marker around an active Geodesic Ruler endpoint ([A] or [B]). */
+function paintRulerDiamond(px: number, py: number, pulse: number): void {
+  splatBeacon(px, py, 0.72 * pulse, 1.18 * pulse, 0.96 * pulse, 0.34)
+  const dRad = sRadius > 44 ? Math.max(5, Math.round(Math.min(11, (sRadius / 110) * 6.5))) : 2
+  const dr = 0.24 * pulse
+  const dg = 1.06 * pulse
+  const db = 0.74 * pulse
+  for (let k = 0; k <= dRad; k++) {
+    const m = dRad - k
+    paintGlow(px + m, py - k, dr, dg, db)
+    paintGlow(px - m, py - k, dr, dg, db)
+    paintGlow(px + m, py + k, dr, dg, db)
+    paintGlow(px - m, py + k, dr, dg, db)
+  }
+}
+
+/** Projects an animated 450 ms emerald-white 3D great-circle Geodesic Ruler arc (A <-> B) + traveling photon pulse + matching [A] & [B] diamond markers. */
 function rasterizeGeodesicRuler(
   pinA: GlobeEvent,
   targetB: GlobeEvent,
   time: number,
+  drawFrac: number,
   viewW: number,
   viewH: number,
 ): void {
   sRulerActive = true
-  sRulerDistKm = haversineKm(pinA.lat, pinA.lon, targetB.lat, targetB.lon)
+  sRulerBadgeText = formatCompactGeodesicBadge(pinA, targetB)
 
   const ax = unitX(pinA.lat, pinA.lon)
   const ay = unitY(pinA.lat)
@@ -1828,31 +2090,32 @@ function rasterizeGeodesicRuler(
   const bx = unitX(targetB.lat, targetB.lon)
   const by = unitY(targetB.lat)
   const bz = unitZ(targetB.lat, targetB.lon)
+  const altA = Math.max(1.02, eventAltitudeScale(pinA))
+  const altB = Math.max(1.02, eventAltitudeScale(targetB))
 
   const dot = Math.max(-1, Math.min(1, ax * bx + ay * by + az * bz))
   const angle = Math.acos(dot)
   const sinAngle = Math.sin(angle)
+  const pulse = 0.88 + 0.16 * Math.sin(time * 5.0)
 
-  // Draw crisp emerald diamond + pinpoint core marker at Reference Pin [A] when front-facing.
-  if (projectAt(ax * 1.02, ay * 1.02, az * 1.02) && proj.depth > 0.015) {
+  // Matching crisp emerald diamond + pinpoint core marker at Reference Pin [A].
+  if (projectAt(ax * altA, ay * altA, az * altA) && proj.depth > 0.015) {
     if (proj.px >= 0 && proj.px < viewW && proj.py >= 0 && proj.py < viewH) {
       sRulerPinAVisible = true
       sRulerPinAPx = proj.px
       sRulerPinAPy = proj.py
     }
-    const pulseA = 0.88 + 0.16 * Math.sin(time * 5.0)
-    splatBeacon(proj.px, proj.py, 0.72 * pulseA, 1.18 * pulseA, 0.96 * pulseA, 0.34)
-    const dRad = sRadius > 44 ? Math.max(5, Math.round(Math.min(11, (sRadius / 110) * 6.5))) : 2
-    const dr = 0.24 * pulseA
-    const dg = 1.06 * pulseA
-    const db = 0.74 * pulseA
-    for (let k = 0; k <= dRad; k++) {
-      const m = dRad - k
-      paintGlow(proj.px + m, proj.py - k, dr, dg, db)
-      paintGlow(proj.px - m, proj.py - k, dr, dg, db)
-      paintGlow(proj.px + m, proj.py + k, dr, dg, db)
-      paintGlow(proj.px - m, proj.py + k, dr, dg, db)
+    paintRulerDiamond(proj.px, proj.py, pulse)
+  }
+
+  // Matching crisp emerald diamond + pinpoint core marker at Locked Target [B].
+  if (projectAt(bx * altB, by * altB, bz * altB) && proj.depth > 0.015) {
+    if (proj.px >= 0 && proj.px < viewW && proj.py >= 0 && proj.py < viewH) {
+      sRulerPinBVisible = true
+      sRulerPinBPx = proj.px
+      sRulerPinBPy = proj.py
     }
+    paintRulerDiamond(proj.px, proj.py, pulse)
   }
 
   // Orthogonal fallback axis for near-antipodal endpoints (angle ~ PI).
@@ -1874,13 +2137,21 @@ function rasterizeGeodesicRuler(
     }
   }
 
-  if (angle >= 0.001) {
+  if (angle >= 0.001 && drawFrac > 0.001) {
     const steps = Math.max(44, Math.round(angle * sRadius * 3.2))
+    const maxStep = Math.max(1, Math.min(steps, Math.ceil(steps * drawFrac)))
     const dashCycles = Math.max(6, angle * 13.5)
+    const badgeTargetT = drawFrac >= 0.5 ? 0.5 : drawFrac * 0.5
     let bestMidDist = 999
 
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps
+    // Traveling luminous white-emerald photon pulse from [A] -> [B] once drawn (> 15%).
+    const photonActive = drawFrac > 0.15
+    const rawPhase = (time * 0.75) % 1
+    const photonPhase = rawPhase < 0 ? rawPhase + 1 : rawPhase
+
+    for (let s = 0; s <= maxStep; s++) {
+      const rawT = s / steps
+      const t = rawT > drawFrac ? drawFrac : rawT
       let ux = 0
       let uy = 0
       let uz = 0
@@ -1899,14 +2170,14 @@ function rasterizeGeodesicRuler(
         uz = wa * az + wb * bz
       }
 
-      const alt = 1.02 + 0.08 * Math.sin(Math.PI * t)
+      const alt = altA * (1 - t) + altB * t + 0.08 * Math.sin(Math.PI * t)
       const wx = ux * alt
       const wy = uy * alt
       const wz = uz * alt
 
       if (projectAt(wx, wy, wz)) {
         if (proj.depth > 0.03 && proj.px >= 0 && proj.px < viewW && proj.py >= 0 && proj.py < viewH) {
-          const midDist = Math.abs(t - 0.5)
+          const midDist = Math.abs(t - badgeTargetT)
           if (midDist < bestMidDist) {
             bestMidDist = midDist
             sRulerMidVisible = true
@@ -1920,15 +2191,63 @@ function rasterizeGeodesicRuler(
         if (dash < 0) {
           dash += 1
         }
+        let r = 0.06
+        let g = 0.28
+        let b = 0.2
         if (dash < 0.62) {
           const tip = dash > 0.42 ? (dash - 0.42) / 0.2 : 0
-          const r = 0.24 + tip * 0.78
-          const g = 0.94 + tip * 0.22
-          const b = 0.68 + tip * 0.4
+          r = 0.24 + tip * 0.78
+          g = 0.94 + tip * 0.22
+          b = 0.68 + tip * 0.4
+        }
+
+        // Luminous white-emerald photon comet trail immediately behind the racing pulse.
+        if (photonActive && photonPhase <= drawFrac && t <= photonPhase) {
+          const behind = photonPhase - t
+          if (behind < 0.095) {
+            const trail = 1 - behind / 0.095
+            const trail2 = trail * trail
+            r += trail2 * 1.1
+            g += trail * 0.65
+            b += trail2 * 0.85
+          }
+        }
+
+        if (dash < 0.62 || r > 0.35) {
           paintArc(proj.px, proj.py, r, g, b)
         } else {
-          paintGlow(proj.px, proj.py, 0.06, 0.28, 0.2)
+          paintGlow(proj.px, proj.py, r, g, b)
         }
+
+        // Bright leading draw head spark during the 450ms sweep animation.
+        if (drawFrac < 0.995 && s === maxStep) {
+          splatBeacon(proj.px, proj.py, 1.15, 1.48, 1.32, 0.36)
+        }
+      }
+    }
+
+    // Blazing luminous white-emerald photon pulse head racing continuously from [A] -> [B].
+    if (photonActive && photonPhase <= drawFrac) {
+      let px3 = 0
+      let py3 = 0
+      let pz3 = 0
+      if (isAntipodal) {
+        const theta = photonPhase * Math.PI
+        const ct = Math.cos(theta)
+        const st = Math.sin(theta)
+        px3 = ax * ct + mx * st
+        py3 = ay * ct + my * st
+        pz3 = az * ct + mz * st
+      } else {
+        const wa = Math.sin((1 - photonPhase) * angle) / sinAngle
+        const wb = Math.sin(photonPhase * angle) / sinAngle
+        px3 = wa * ax + wb * bx
+        py3 = wa * ay + wb * by
+        pz3 = wa * az + wb * bz
+      }
+      const pAlt = altA * (1 - photonPhase) + altB * photonPhase + 0.08 * Math.sin(Math.PI * photonPhase)
+      if (projectAt(px3 * pAlt, py3 * pAlt, pz3 * pAlt)) {
+        splatBeacon(proj.px, proj.py, 1.35, 1.55, 1.42, 0.44)
       }
     }
   } else if (sRulerPinAVisible) {
@@ -1938,41 +2257,42 @@ function rasterizeGeodesicRuler(
   }
 }
 
-/** Draws a razor-sharp military tactical target-lock reticle with a 100% unobstructed center. */
+/** Draws a razor-sharp military tactical target-lock reticle with a 100% unobstructed center and thermal contrast halo. */
 function rasterizeTargetReticle(px: number, py: number, time: number): void {
   const pulse = 0.86 + 0.16 * Math.sin(time * 4.0)
   const breath = 1.5 * Math.sin(time * 4.0)
+  const isThermal = sMode === 2
 
   if (sRadius <= 44) {
     // Half-block mode: clean 1-cell tactical corner brackets + cardinal ticks, unobstructed center.
     const b = Math.max(3, Math.round(3.4 + breath * 0.35))
     const arm = 2
-    const br = 0.72 * pulse
-    const bg = 1.06 * pulse
-    const bb = 1.15 * pulse
+    const br = (isThermal ? 0.96 : 0.72) * pulse
+    const bg = (isThermal ? 1.1 : 1.06) * pulse
+    const bb = (isThermal ? 1.18 : 1.15) * pulse
 
     for (let k = 0; k <= arm; k++) {
-      paintGlow(px - b + k, py - b, br, bg, bb)
-      paintGlow(px - b, py - b + k, br, bg, bb)
-      paintGlow(px + b - k, py - b, br, bg, bb)
-      paintGlow(px + b, py - b + k, br, bg, bb)
-      paintGlow(px - b + k, py + b, br, bg, bb)
-      paintGlow(px - b, py + b - k, br, bg, bb)
-      paintGlow(px + b - k, py + b, br, bg, bb)
-      paintGlow(px + b, py + b - k, br, bg, bb)
+      paintReticlePixel(px - b + k, py - b, br, bg, bb)
+      paintReticlePixel(px - b, py - b + k, br, bg, bb)
+      paintReticlePixel(px + b - k, py - b, br, bg, bb)
+      paintReticlePixel(px + b, py - b + k, br, bg, bb)
+      paintReticlePixel(px - b + k, py + b, br, bg, bb)
+      paintReticlePixel(px - b, py + b - k, br, bg, bb)
+      paintReticlePixel(px + b - k, py + b, br, bg, bb)
+      paintReticlePixel(px + b, py + b - k, br, bg, bb)
     }
 
-    const tr = 0.42 * pulse
-    const tg = 0.92 * pulse
-    const tb = 1.04 * pulse
-    paintGlow(px + b + 1, py, tr, tg, tb)
-    paintGlow(px + b + 2, py, tr, tg, tb)
-    paintGlow(px - b - 1, py, tr, tg, tb)
-    paintGlow(px - b - 2, py, tr, tg, tb)
-    paintGlow(px, py + b + 1, tr, tg, tb)
-    paintGlow(px, py + b + 2, tr, tg, tb)
-    paintGlow(px, py - b - 1, tr, tg, tb)
-    paintGlow(px, py - b - 2, tr, tg, tb)
+    const tr = (isThermal ? 0.18 : 0.42) * pulse
+    const tg = (isThermal ? 0.96 : 0.92) * pulse
+    const tb = (isThermal ? 1.08 : 1.04) * pulse
+    paintReticlePixel(px + b + 1, py, tr, tg, tb)
+    paintReticlePixel(px + b + 2, py, tr, tg, tb)
+    paintReticlePixel(px - b - 1, py, tr, tg, tb)
+    paintReticlePixel(px - b - 2, py, tr, tg, tb)
+    paintReticlePixel(px, py + b + 1, tr, tg, tb)
+    paintReticlePixel(px, py + b + 2, tr, tg, tb)
+    paintReticlePixel(px, py - b - 1, tr, tg, tb)
+    paintReticlePixel(px, py - b - 2, tr, tg, tb)
     return
   }
 
@@ -1982,20 +2302,20 @@ function rasterizeTargetReticle(px: number, py: number, time: number): void {
   const bracketR = Math.max(innerR, Math.round(innerR + 1.5 + breath))
   const armLen = Math.max(4, Math.round(5.5 * scale))
 
-  const br = 0.78 * pulse
-  const bg = 1.08 * pulse
-  const bb = 1.18 * pulse
+  const br = (isThermal ? 0.98 : 0.78) * pulse
+  const bg = (isThermal ? 1.12 : 1.08) * pulse
+  const bb = (isThermal ? 1.18 : 1.18) * pulse
 
   // 4 crisp 1-pixel L-shaped corner brackets (every pixel strictly at radius >= bracketR >= innerR).
   for (let k = 0; k <= armLen; k++) {
-    paintGlow(px - bracketR + k, py - bracketR, br, bg, bb)
-    paintGlow(px - bracketR, py - bracketR + k, br, bg, bb)
-    paintGlow(px + bracketR - k, py - bracketR, br, bg, bb)
-    paintGlow(px + bracketR, py - bracketR + k, br, bg, bb)
-    paintGlow(px - bracketR + k, py + bracketR, br, bg, bb)
-    paintGlow(px - bracketR, py + bracketR - k, br, bg, bb)
-    paintGlow(px + bracketR - k, py + bracketR, br, bg, bb)
-    paintGlow(px + bracketR, py + bracketR - k, br, bg, bb)
+    paintReticlePixel(px - bracketR + k, py - bracketR, br, bg, bb)
+    paintReticlePixel(px - bracketR, py - bracketR + k, br, bg, bb)
+    paintReticlePixel(px + bracketR - k, py - bracketR, br, bg, bb)
+    paintReticlePixel(px + bracketR, py - bracketR + k, br, bg, bb)
+    paintReticlePixel(px - bracketR + k, py + bracketR, br, bg, bb)
+    paintReticlePixel(px - bracketR, py + bracketR - k, br, bg, bb)
+    paintReticlePixel(px + bracketR - k, py + bracketR, br, bg, bb)
+    paintReticlePixel(px + bracketR, py + bracketR - k, br, bg, bb)
   }
 
   // Delicate 1-pixel rotating dashed tick ring (12 fine ticks rotating slowly with time) cleanly outside brackets.
@@ -2003,30 +2323,30 @@ function rasterizeTargetReticle(px: number, py: number, time: number): void {
   const rotOffset = time * 0.32
   const tickArcSpan = 0.14
   const samplesPerTick = Math.max(4, Math.round(ringR * tickArcSpan * 1.6))
-  const rr = 0.28 * pulse
-  const rg = 0.88 * pulse
-  const rb = 1.02 * pulse
+  const rr = (isThermal ? 0.16 : 0.28) * pulse
+  const rg = (isThermal ? 0.94 : 0.88) * pulse
+  const rb = (isThermal ? 1.08 : 1.02) * pulse
   const tickStep = TWO_PI / 12
 
   for (let t = 0; t < 12; t++) {
     const baseA = rotOffset + t * tickStep
     for (let s = 0; s <= samplesPerTick; s++) {
       const a = baseA + (s / samplesPerTick - 0.5) * tickArcSpan
-      paintGlow(px + Math.cos(a) * ringR, py + Math.sin(a) * ringR, rr, rg, rb)
+      paintReticlePixel(px + Math.cos(a) * ringR, py + Math.sin(a) * ringR, rr, rg, rb)
     }
   }
 
   // 4 short 1-pixel cardinal hairline ticks.
   const cardStart = Math.round(ringR - Math.max(1.5, 1.5 * scale))
   const cardEnd = Math.round(ringR + Math.max(3.5, 4.2 * scale))
-  const cr = 0.62 * pulse
-  const cg = 1.02 * pulse
-  const cb = 1.12 * pulse
+  const cr = (isThermal ? 0.24 : 0.62) * pulse
+  const cg = (isThermal ? 0.98 : 1.02) * pulse
+  const cb = (isThermal ? 1.12 : 1.12) * pulse
   for (let d = cardStart; d <= cardEnd; d++) {
-    paintGlow(px + d, py, cr, cg, cb)
-    paintGlow(px - d, py, cr, cg, cb)
-    paintGlow(px, py + d, cr, cg, cb)
-    paintGlow(px, py - d, cr, cg, cb)
+    paintReticlePixel(px + d, py, cr, cg, cb)
+    paintReticlePixel(px - d, py, cr, cg, cb)
+    paintReticlePixel(px, py + d, cr, cg, cb)
+    paintReticlePixel(px, py - d, cr, cg, cb)
   }
 }
 
@@ -2148,13 +2468,23 @@ function prepareGlobeFrame(
   ensureGlowBuffers(safeW * safeH)
 
   sRulerActive = false
-  sRulerDistKm = 0
+  sRulerBadgeText = ""
   sRulerMidVisible = false
   sRulerMidPx = 0
   sRulerMidPy = 0
   sRulerPinAVisible = false
   sRulerPinAPx = 0
   sRulerPinAPy = 0
+  sRulerPinBVisible = false
+  sRulerPinBPx = 0
+  sRulerPinBPy = 0
+  sTrackOriginVisible = false
+  sTrackOriginPx = 0
+  sTrackOriginPy = 0
+  sTrackOriginLabel = ""
+
+  // Focus treatment: dim unrelated background arcs, orbits, cables, & distant pins by ~60% when target-locked.
+  const bgScale = state.camera.autoSpin ? 1.0 : 0.42
 
   // Pass 1: non-selected events (tier 0 = filtered-out faint dot, tier 1 = translucent trace).
   let selectedEvent: GlobeEvent | null = null
@@ -2180,40 +2510,44 @@ function prepareGlobeFrame(
     const tier = matches ? 1 : 0
 
     if (ev.category === "quake" && state.layers.quakes) {
-      rasterizeQuakeEvent(ev, timeSec, i, tier)
+      rasterizeQuakeEvent(ev, timeSec, i, tier, bgScale)
     } else if (ev.category === "hazard" && state.layers.hazards) {
-      rasterizeHazardEvent(ev, timeSec, i, tier)
+      rasterizeHazardEvent(ev, timeSec, i, tier, bgScale)
     } else if (ev.category === "flight" && state.layers.flights) {
-      rasterizeFlightEvent(ev, timeSec, tier)
+      rasterizeFlightEvent(ev, timeSec, tier, bgScale)
     } else if (ev.category === "orbit" && state.layers.orbits) {
-      rasterizeOrbitEvent(ev, timeSec, tier)
+      rasterizeOrbitEvent(ev, timeSec, tier, bgScale)
     } else if (ev.category === "cable" && state.layers.cables) {
-      rasterizeCableEvent(ev, timeSec, i, tier)
+      rasterizeCableEvent(ev, timeSec, i, tier, bgScale)
     }
   }
 
   // Pass 2: render locked target LAST at full brilliance (tier 2) above all traces.
   if (selectedEvent !== null) {
     if (selectedEvent.category === "quake" && state.layers.quakes) {
-      rasterizeQuakeEvent(selectedEvent, timeSec, selectedIndex, 2)
+      rasterizeQuakeEvent(selectedEvent, timeSec, selectedIndex, 2, 1.0)
     } else if (selectedEvent.category === "hazard" && state.layers.hazards) {
-      rasterizeHazardEvent(selectedEvent, timeSec, selectedIndex, 2)
+      rasterizeHazardEvent(selectedEvent, timeSec, selectedIndex, 2, 1.0)
     } else if (selectedEvent.category === "flight" && state.layers.flights) {
-      rasterizeFlightEvent(selectedEvent, timeSec, 2)
+      rasterizeFlightEvent(selectedEvent, timeSec, 2, 1.0)
     } else if (selectedEvent.category === "orbit" && state.layers.orbits) {
-      rasterizeOrbitEvent(selectedEvent, timeSec, 2)
+      rasterizeOrbitEvent(selectedEvent, timeSec, 2, 1.0)
     } else if (selectedEvent.category === "cable" && state.layers.cables) {
-      rasterizeCableEvent(selectedEvent, timeSec, selectedIndex, 2)
+      rasterizeCableEvent(selectedEvent, timeSec, selectedIndex, 2, 1.0)
     }
   }
 
-  // Pass 3: 3D Great-Circle Geodesic Ruler connecting Reference Pin A <-> Locked Target B.
+  // Pass 3: Animated 450 ms 3D Great-Circle Geodesic Ruler connecting Reference Pin A <-> Locked Target B.
   if (
     pinnedEvent !== null &&
     selectedEvent !== null &&
     pinnedEvent.id !== selectedEvent.id
   ) {
-    rasterizeGeodesicRuler(pinnedEvent, selectedEvent, timeSec, safeW, safeH)
+    const rulerElapsed = Math.max(0, state.elapsedMs - state.rulerDrawStartedAtMs)
+    const rawFrac = Math.min(1, rulerElapsed / 450)
+    const invFrac = 1 - rawFrac
+    const drawFrac = 1 - invFrac * invFrac * invFrac
+    rasterizeGeodesicRuler(pinnedEvent, selectedEvent, timeSec, drawFrac, safeW, safeH)
   }
 
   // Project locked target anchor and rasterize razor-sharp tactical reticle into glow buffers.
@@ -2294,6 +2628,7 @@ function drawCityHubLabels(
   lockedVisible: boolean,
   lockedCellX: number,
   lockedCellY: number,
+  targetLocked: boolean,
 ): void {
   if (rect.columns < 20 || rect.rows < 8) {
     return
@@ -2307,6 +2642,7 @@ function drawCityHubLabels(
     return
   }
 
+  const hubStyle = targetLocked ? CITY_LABEL_DIM_STYLE : CITY_LABEL_STYLE
   let placedCount = 0
   for (let i = 0; i < HUB_COUNT; i++) {
     const hx = HUB_X[i] ?? 0
@@ -2359,33 +2695,38 @@ function drawCityHubLabels(
     placedCount += 1
 
     const code = HUB_CODES[i] ?? ""
-    text(frame, cellX, cellY, `·${code}`, CITY_LABEL_STYLE, rect)
+    text(frame, cellX, cellY, `·${code}`, hubStyle, rect)
   }
 }
 
-function formatIntWithCommas(value: number): string {
-  const n = Math.max(0, Math.round(value))
-  const s = `${n}`
-  if (s.length <= 3) {
-    return s
+function drawHazardTrackOriginTag(
+  frame: Frame,
+  rect: Rect,
+  lockedVisible: boolean,
+  lockedCellX: number,
+  lockedCellY: number,
+): void {
+  if (!sTrackOriginVisible || sTrackOriginLabel.length === 0 || rect.columns < 20 || rect.rows < 8) {
+    return
   }
-  const first = s.length % 3 || 3
-  let out = s.slice(0, first)
-  for (let i = first; i < s.length; i += 3) {
-    out += `,${s.slice(i, i + 3)}`
+  const minRow = rect.y + 2
+  const maxRow = rect.y + rect.rows - 3
+  const cellX = rect.x + Math.floor((sTrackOriginPx / sWidth) * rect.columns)
+  const cellY = rect.y + Math.floor((sTrackOriginPy / sHeight) * rect.rows)
+  if (cellY < minRow || cellY > maxRow) {
+    return
   }
-  return out
-}
-
-function formatGeodesicBadge(distKm: number): string {
-  const kmStr = formatIntWithCommas(distKm)
-  const flightHours = distKm / 905
-  const totalMin = Math.round(flightHours * 60)
-  const hours = Math.floor(totalMin / 60)
-  const mins = totalMin % 60
-  const minStr = mins < 10 ? `0${mins}` : `${mins}`
-  const fiberMs = distKm / 190
-  return `${kmStr} km · ${hours}h${minStr}m · ${fiberMs.toFixed(1)}ms`
+  if (lockedVisible && Math.abs(cellX - lockedCellX) <= 10 && Math.abs(cellY - lockedCellY) <= 1) {
+    return
+  }
+  const tag = `·${sTrackOriginLabel}`
+  let tx = cellX + 1
+  if (tx + tag.length > rect.x + rect.columns - 1) {
+    tx = cellX - tag.length - 1
+  }
+  if (tx >= rect.x + 1 && tx + tag.length <= rect.x + rect.columns - 1) {
+    text(frame, tx, cellY, tag, TRACK_TIME_STYLE, rect)
+  }
 }
 
 function drawGeodesicRulerHud(
@@ -2402,7 +2743,7 @@ function drawGeodesicRulerHud(
   const minRow = rect.rows >= 8 ? rect.y + 2 : rect.y
   const maxRow = rect.rows >= 8 ? rect.y + rect.rows - 3 : rect.y + rect.rows - 1
 
-  // 1. Compute floating midpoint HUD badge placement first so [A] can avoid colliding with it.
+  // 1. Compute floating midpoint HUD badge placement first so [A] & [B] can avoid colliding with it.
   let hasBadge = false
   let badgeX = 0
   let badgeY = 0
@@ -2410,10 +2751,13 @@ function drawGeodesicRulerHud(
   let metricsText = ""
   const glyphPrefix = " ⟷ "
 
-  if (sRulerMidVisible) {
+  if (sRulerMidVisible && sRulerBadgeText.length > 0) {
     const midCellX = rect.x + Math.floor((sRulerMidPx / sWidth) * rect.columns)
     const midCellY = rect.y + Math.floor((sRulerMidPy / sHeight) * rect.rows)
-    metricsText = truncate(formatGeodesicBadge(sRulerDistKm), Math.max(10, rect.columns - 7))
+    const rawBody = sRulerBadgeText.startsWith("⟷ ")
+      ? sRulerBadgeText.slice(2)
+      : sRulerBadgeText
+    metricsText = truncate(rawBody, Math.max(10, rect.columns - 7))
     badgeWidth = glyphPrefix.length + metricsText.length + 1
 
     badgeX = Math.round(midCellX - badgeWidth * 0.5)
@@ -2438,10 +2782,10 @@ function drawGeodesicRulerHud(
   }
 
   // 2. Crisp emerald [A] marker badge at Reference Pin A (when front-facing & clear of reticle/badge).
+  const badgeW = 3
   if (sRulerPinAVisible) {
     const pinCellX = rect.x + Math.floor((sRulerPinAPx / sWidth) * rect.columns)
     const pinCellY = rect.y + Math.floor((sRulerPinAPy / sHeight) * rect.rows)
-    const badgeW = 3
     let ax = pinCellX + 2
     if (ax + badgeW > rect.x + rect.columns - 1) {
       ax = pinCellX - badgeW - 1
@@ -2458,11 +2802,32 @@ function drawGeodesicRulerHud(
     const clashesReticle =
       lockedVisible && Math.abs(ay - lockedCellY) <= 1 && Math.abs(ax - lockedCellX) <= 5
     if (!clashesReticle) {
-      text(frame, ax, ay, "[A]", RULER_PIN_A_STYLE, rect)
+      text(frame, ax, ay, "[A]", RULER_PIN_STYLE, rect)
     }
   }
 
-  // 3. Draw floating emerald midpoint HUD badge: ` ⟷ 6,412 km · 7h05m · 33.7ms `.
+  // 3. Matching crisp emerald [B] marker badge at Locked Target B (placed cleanly clear of reticle label & midpoint badge).
+  if (sRulerPinBVisible) {
+    const pinBCellX = rect.x + Math.floor((sRulerPinBPx / sWidth) * rect.columns)
+    const pinBCellY = rect.y + Math.floor((sRulerPinBPy / sHeight) * rect.rows)
+    // Reticle label normally sits to the right of Target B, so place [B] cleanly to the left (or above if near left edge).
+    let bx = pinBCellX - badgeW - 2
+    let by = Math.max(minRow, Math.min(maxRow, pinBCellY))
+    if (bx < rect.x + 1) {
+      bx = Math.max(rect.x + 1, Math.min(rect.x + rect.columns - badgeW - 1, pinBCellX - 1))
+      by = Math.max(minRow, pinBCellY - 2)
+    }
+    if (hasBadge && by === badgeY && bx < badgeX + badgeWidth && bx + badgeW > badgeX) {
+      if (by + 1 <= maxRow && (!lockedVisible || by + 1 !== lockedCellY)) {
+        by += 1
+      } else if (by - 1 >= minRow) {
+        by -= 1
+      }
+    }
+    text(frame, bx, by, "[B]", RULER_PIN_STYLE, rect)
+  }
+
+  // 4. Draw floating emerald midpoint HUD badge using shared `formatCompactGeodesicBadge` parity.
   if (hasBadge) {
     const nextX = text(frame, badgeX, badgeY, glyphPrefix, RULER_BADGE_GLYPH_STYLE, rect)
     text(frame, nextX, badgeY, `${metricsText} `, RULER_BADGE_TEXT_STYLE, rect)
@@ -2784,12 +3149,17 @@ export function drawGlobe(
   state.lockedScreenPos.y = lockedCellY
   state.lockedScreenPos.visible = lockedVisible
 
-  // Crisp 3D city / hub callout labels directly over the planet (and above kitty placeholders).
+  // Crisp 3D city / hub callout labels directly over the planet (dimmed when target-locked).
   if (state.layers.labels) {
-    drawCityHubLabels(frame, rect, lockedVisible, lockedCellX, lockedCellY)
+    drawCityHubLabels(frame, rect, lockedVisible, lockedCellX, lockedCellY, !state.camera.autoSpin)
   }
 
-  // Floating Geodesic Ruler [A] marker & midpoint metrics badge (when pinnedEventId !== selectedEventId).
+  // Compact origin timestamp tag for locked NASA historical storm track when visible.
+  if (sTrackOriginVisible) {
+    drawHazardTrackOriginTag(frame, rect, lockedVisible, lockedCellX, lockedCellY)
+  }
+
+  // Floating Geodesic Ruler [A]/[B] markers & midpoint metrics badge (when pinnedEventId !== selectedEventId).
   if (sRulerActive) {
     drawGeodesicRulerHud(frame, rect, lockedVisible, lockedCellX, lockedCellY)
   }

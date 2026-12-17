@@ -152,29 +152,19 @@ function snapClamped(value: number, min: number, max: number, step: number): num
 }
 
 function formatLatSlider(v: number): string {
-  const rounded = Math.round(v)
-  if (rounded > 0) {
-    return `${rounded}°N`
-  }
-  if (rounded < 0) {
-    return `${Math.abs(rounded)}°S`
-  }
-  return "0°"
+  return `${Math.abs(v).toFixed(1)}°${v >= 0 ? "N" : "S"}`
 }
 
 function formatLonSlider(v: number): string {
-  const rounded = Math.round(v)
-  if (rounded > 0) {
-    return `${rounded}°E`
-  }
-  if (rounded < 0) {
-    return `${Math.abs(rounded)}°W`
-  }
-  return "0°"
+  return `${Math.abs(v).toFixed(1)}°${v >= 0 ? "E" : "W"}`
 }
 
 function formatZoomSlider(v: number): string {
   return `${(v / 100).toFixed(2)}x`
+}
+
+function formatLiveZoom(zoom: number): string {
+  return `${zoom.toFixed(2)}x`
 }
 
 function quakeBtnText(width: number): string {
@@ -341,6 +331,7 @@ function drawCompactSlider(
   max: number,
   step: number,
   format: (v: number) => string,
+  liveDisplay: string,
   onChange: (next: number, source: ActionSource) => void,
   getActionSource: () => ActionSource,
 ): void {
@@ -363,9 +354,8 @@ function drawCompactSlider(
     },
     (root) => {
       Slider.Content(root, rect, (part) => {
-        const shownVal = format(part.state.value.get())
         const prefix = `${shortLabel} `
-        const suffix = ` ${shownVal}`
+        const suffix = ` ${liveDisplay}`
         const prefixW = widthOf(prefix)
         const suffixW = widthOf(suffix)
         const trackW = Math.max(0, part.rect.columns - prefixW - suffixW)
@@ -687,6 +677,9 @@ export function drawControlsPanel(
   const latVal = snapClamped(state.camera.lat, -75, 75, 5)
   const lonVal = snapClamped(state.camera.lon, -180, 180, 10)
   const zoomVal = snapClamped(Math.round(state.camera.zoom * 100), 85, 220, 5)
+  const liveLatDisplay = formatLatSlider(state.liveLat)
+  const liveLonDisplay = formatLonSlider(state.liveLon)
+  const liveZoomDisplay = formatLiveZoom(state.liveZoom)
 
   const switchCols = inner.columns >= 52 ? 5 : inner.columns >= 21 ? 3 : 2
   const layerRowsNeeded = Math.ceil(LAYER_CONTROLS.length / switchCols)
@@ -706,6 +699,7 @@ export function drawControlsPanel(
       75,
       5,
       formatLatSlider,
+      liveLatDisplay,
       (v, src) => actions.setCameraLat(v, src),
       getActionSource,
     )
@@ -722,6 +716,7 @@ export function drawControlsPanel(
         180,
         10,
         formatLonSlider,
+        liveLonDisplay,
         (v, src) => actions.setCameraLon(v, src),
         getActionSource,
       )
@@ -739,6 +734,7 @@ export function drawControlsPanel(
         220,
         5,
         formatZoomSlider,
+        liveZoomDisplay,
         (v, src) => actions.setCameraZoom(v / 100, src),
         getActionSource,
       )
@@ -760,6 +756,7 @@ export function drawControlsPanel(
       75,
       5,
       formatLatSlider,
+      liveLatDisplay,
       (v, src) => actions.setCameraLat(v, src),
       getActionSource,
     )
@@ -774,6 +771,7 @@ export function drawControlsPanel(
       180,
       10,
       formatLonSlider,
+      liveLonDisplay,
       (v, src) => actions.setCameraLon(v, src),
       getActionSource,
     )
@@ -788,6 +786,7 @@ export function drawControlsPanel(
       220,
       5,
       formatZoomSlider,
+      liveZoomDisplay,
       (v, src) => actions.setCameraZoom(v / 100, src),
       getActionSource,
     )

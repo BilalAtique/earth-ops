@@ -1,4 +1,4 @@
-import type { EarthOpsState, GlobeEvent } from "../types.ts"
+import type { EarthOpsState, GlobeEvent, TrackObservation } from "../types.ts"
 import {
   clearLiveFlightOrigins,
   destinationPoint,
@@ -21,9 +21,11 @@ const NASA_FEED_TIMEOUT_MS = 22000
 const MAX_LIVE_QUAKES = 16
 const MAX_LIVE_HAZARDS = 8
 const MAX_LIVE_ADSB = 12
+const MAX_NASA_TRACK_POINTS = 24
 const MAX_NOAA_KP_HISTORY = 24
 const ADSB_DEST_DIST_KM = 1800
 const MAX_AGENT_LOG_ENTRIES = 60
+const TOTAL_LIVE_FEEDS = 5
 
 interface ParsedUsgsResult {
   totalCount: number
@@ -79,6 +81,16 @@ interface RawQuakeCandidate {
   depthKm: number
 }
 
+interface RawTrackPoint {
+  lat: number
+  lon: number
+  magValue: number | null
+  magUnit: string
+  timeUtc: string
+  timeMs: number | null
+  order: number
+}
+
 interface RawNasaCandidate {
   id: string
   title: string
@@ -92,6 +104,8 @@ interface RawNasaCandidate {
   magnitudeValue: number | null
   magnitudeUnit: string
   dateStr: string
+  trackPoints: TrackObservation[]
+  observedValues: number[]
   order: number
 }
 
@@ -402,6 +416,18 @@ function formatHazardRegion(title: string, lat: number, lon: number, categoryTit
   return categoryTitle.length > 26 ? categoryTitle.slice(0, 26).trim() : categoryTitle
 }
 
+function normalizeMetricUnit(rawUnit: string): string {
+  const trimmed = rawUnit.trim()
+  if (trimmed.length === 0) {
+    return ""
+  }
+  const lower = trimmed.toLowerCase()
+  if (lower === "kts" || lower === "kt") {
+    return "kt"
+  }
+  return trimmed
+}
+
 function formatHazardMetricLabel(
   badge: string,
   magValue: number | null,
@@ -637,6 +663,7 @@ function parseUsgsPayload(payload: unknown): ParsedUsgsResult {
         detail: `USGS LIVE · ${q.place} · depth ${depthDetail}km`,
         liveSource: true,
         tsunami: q.tsunami,
+        metricUnit: "Mw",
         history: buildSeismicWaveform(q.mag, q.lat * 31 + q.lon * 17 + i),
       }),
     )
@@ -675,13 +702,9 @@ function parseNasaEonetPayload(payload: unknown): ParsedNasaResult {
       continue
     }
 
-    let lat: number | null = null
-    let lon: number | null = null
-    let magValue: number | null = null
-    let magUnit = ""
-    let dateStr = ""
+    const rawObs: RawTrackPoint[] = []
 
-    for (let gIdx = rawGeom.length - 1; gIdx >= 0; gIdx--) {
+    for (let gIdx = 0; gIdx < rawGeom.length; gIdx++) {
       const geomEntry: unknown = rawGeom[gIdx]
       if (!isRecord(geomEntry)) {
         continue
@@ -701,19 +724,66 @@ function parseNasaEonetPayload(payload: unknown): ParsedNasaResult {
       if (rawLat < -90 || rawLat > 90 || rawLon < -180 || rawLon > 180) {
         continue
       }
-      lon = wrapLon(rawLon)
-      lat = clamp(rawLat, -90, 90)
-      magValue = readFiniteNumber(geomEntry["magnitudeValue"])
+      const gLon = wrapLon(rawLon)
+      const gLat = clamp(rawLat, -90, 90)
+      const gMag = readFiniteNumber(geomEntry["magnitudeValue"])
       const rawUnit = geomEntry["magnitudeUnit"]
-      magUnit = typeof rawUnit === "string" ? rawUnit : ""
+      const gUnit = typeof rawUnit === "string" ? rawUnit.trim() : ""
       const rawDate = geomEntry["date"]
-      dateStr = typeof rawDate === "string" ? rawDate : ""
-      break
+      const gDate = typeof rawDate === "string" ? rawDate.trim() : ""
+      const parsedMs = gDate.length > 0 ? Date.parse(gDate) : Number.NaN
+      rawObs.push({
+        lat: gLat,
+        lon: gLon,
+        magValue: gMag,
+        magUnit: gUnit,
+        timeUtc: gDate,
+        timeMs: Number.isFinite(parsedMs) ? parsedMs : null,
+        order: gIdx,
+      })
     }
 
-    if (lat === null || lon === null) {
+    if (rawObs.length === 0) {
       continue
     }
+
+    rawObs.sort((a, b) => {
+      if (a.timeMs !== null && b.timeMs !== null && a.timeMs !== b.timeMs) {
+        return a.timeMs - b.timeMs
+      }
+      return a.order - b.order
+    })
+
+    const startObs =
+      rawObs.length > MAX_NASA_TRACK_POINTS ? rawObs.length - MAX_NASA_TRACK_POINTS : 0
+    const recentObs = startObs > 0 ? rawObs.slice(startObs) : rawObs
+    const trackPoints: TrackObservation[] = []
+    const observedValues: number[] = []
+    let latestMagValue: number | null = null
+    let latestMagUnit = ""
+    for (let oIdx = 0; oIdx < recentObs.length; oIdx++) {
+      const obs = recentObs[oIdx]!
+      trackPoints.push({
+        lat: obs.lat,
+        lon: obs.lon,
+        value: obs.magValue ?? 0,
+        timeUtc: obs.timeUtc,
+      })
+      if (obs.magValue !== null && obs.magValue > 0) {
+        observedValues.push(Math.round(obs.magValue * 100) / 100)
+        latestMagValue = obs.magValue
+      }
+      if (obs.magUnit.length > 0) {
+        latestMagUnit = obs.magUnit
+      }
+    }
+
+    const latest = recentObs[recentObs.length - 1]!
+    const lat = latest.lat
+    const lon = latest.lon
+    const magValue = latest.magValue ?? latestMagValue
+    const magUnit = latest.magUnit.length > 0 ? latest.magUnit : latestMagUnit
+    const dateStr = latest.timeUtc
 
     let categoryId = ""
     let categoryTitle = "Natural Hazard"
@@ -750,6 +820,8 @@ function parseNasaEonetPayload(payload: unknown): ParsedNasaResult {
       magnitudeValue: magValue,
       magnitudeUnit: magUnit,
       dateStr,
+      trackPoints,
+      observedValues,
       order: i,
     })
   }
@@ -773,6 +845,20 @@ function parseNasaEonetPayload(payload: unknown): ParsedNasaResult {
     const metricLabel = formatHazardMetricLabel(c.badge, c.magnitudeValue, c.magnitudeUnit)
     const detail = `NASA EONET LIVE · ${c.categoryTitle} · ${c.title}`
     const shortTag = buildHazardShortTag(c.title, code)
+    const geomUnit = normalizeMetricUnit(c.magnitudeUnit)
+    const hasRealHistory = c.trackPoints.length >= 2 && c.observedValues.length >= 2
+    const history = hasRealHistory
+      ? c.observedValues
+      : buildHazardWaveform(c.severity, c.lat * 29 + c.lon * 13 + i)
+    const metricUnit = hasRealHistory
+      ? geomUnit.length > 0
+        ? geomUnit
+        : "kt"
+      : geomUnit.length > 0
+        ? geomUnit
+        : c.badge === "STORM"
+          ? "kt"
+          : undefined
 
     entries.push({
       badge: c.badge,
@@ -790,7 +876,9 @@ function parseNasaEonetPayload(payload: unknown): ParsedNasaResult {
         metricLabel,
         detail,
         liveSource: true,
-        history: buildHazardWaveform(c.severity, c.lat * 29 + c.lon * 13 + i),
+        trackPoints: c.trackPoints.length > 0 ? c.trackPoints : undefined,
+        metricUnit,
+        history,
       }),
     })
   }
@@ -856,7 +944,23 @@ function parseAdsbPayload(payload: unknown): ParsedAdsbResult {
       continue
     }
     const callsign = rawFlight.trim().toUpperCase()
-    if (callsign.length === 0) {
+    if (callsign.length < 2 || callsign.length > 8) {
+      continue
+    }
+    let validCallsign = true
+    let hasLetterOrDigit = false
+    for (let c = 0; c < callsign.length; c++) {
+      const code = callsign.charCodeAt(c)
+      const isDigit = code >= 48 && code <= 57
+      const isUpper = code >= 65 && code <= 90
+      if (isDigit || isUpper) {
+        hasLetterOrDigit = true
+      } else if (code !== 45) {
+        validCallsign = false
+        break
+      }
+    }
+    if (!validCallsign || !hasLetterOrDigit) {
       continue
     }
 
@@ -973,6 +1077,7 @@ function parseAdsbPayload(payload: unknown): ParsedAdsbResult {
         headingDeg: c.track,
         aircraftType: c.aircraftType,
         squawk: c.squawk,
+        metricUnit: "kt",
         history: buildFlightSpeedWaveform(c.gs, c.lat * 23 + c.lon * 19 + i),
       }),
     })
@@ -1072,13 +1177,6 @@ function pushSystemAgentLog(state: EarthOpsState, summary: string): void {
   }
 }
 
-function errorMessage(err: unknown): string {
-  if (err instanceof Error && err.message.length > 0) {
-    return err.message
-  }
-  return "fetch failed"
-}
-
 /**
  * Fetches live planetary telemetry in parallel from USGS Earthquakes, NASA EONET Active Natural
  * Events, Live Military/Gov ADS-B Transponders (adsb.lol), WhereTheISS.at (ISS Zarya), and
@@ -1096,53 +1194,72 @@ export async function syncLiveTelemetry(
   let adsbResult: ParsedAdsbResult | null = null
   let issResult: ParsedIssResult | null = null
   let noaaResult: ParsedNoaaResult | null = null
-  const errors: string[] = []
 
   const usgsTask = fetchJsonWithTimeout(USGS_FEED_URL, FEED_TIMEOUT_MS)
     .then((data) => {
       usgsResult = parseUsgsPayload(data)
     })
-    .catch((err: unknown) => {
-      errors.push(`USGS: ${errorMessage(err)}`)
+    .catch(() => {
+      usgsResult = null
     })
 
   const nasaTask = fetchJsonWithTimeout(NASA_EONET_FEED_URL, NASA_FEED_TIMEOUT_MS)
     .then((data) => {
       nasaResult = parseNasaEonetPayload(data)
     })
-    .catch((err: unknown) => {
-      errors.push(`NASA: ${errorMessage(err)}`)
+    .catch(() => {
+      nasaResult = null
     })
 
   const adsbTask = fetchJsonWithTimeout(ADSB_FEED_URL, FEED_TIMEOUT_MS)
     .then((data) => {
       adsbResult = parseAdsbPayload(data)
     })
-    .catch((err: unknown) => {
-      errors.push(`ADS-B: ${errorMessage(err)}`)
+    .catch(() => {
+      adsbResult = null
     })
 
   const issTask = fetchJsonWithTimeout(ISS_FEED_URL, FEED_TIMEOUT_MS)
     .then((data) => {
       issResult = parseIssPayload(data)
     })
-    .catch((err: unknown) => {
-      errors.push(`ISS: ${errorMessage(err)}`)
+    .catch(() => {
+      issResult = null
     })
 
   const noaaTask = fetchJsonWithTimeout(NOAA_KP_FEED_URL, FEED_TIMEOUT_MS)
     .then((data) => {
       noaaResult = parseNoaaKpPayload(data)
     })
-    .catch((err: unknown) => {
-      errors.push(`NOAA: ${errorMessage(err)}`)
+    .catch(() => {
+      noaaResult = null
     })
 
   await Promise.all([usgsTask, nasaTask, adsbTask, issTask, noaaTask])
 
   const now = new Date()
+  const nowUtcSec =
+    now.getUTCHours() * 3600 +
+    now.getUTCMinutes() * 60 +
+    now.getUTCSeconds() +
+    now.getUTCMilliseconds() / 1000
+  state.utcOffsetSec = nowUtcSec - state.elapsedMs / 1000
   const clockStr = formatUtcClock(now)
+
+  const usgsOk = usgsResult !== null
+  const nasaOk = nasaResult !== null
+  const adsbOk = adsbResult !== null
+  const issOk = issResult !== null
+  const noaaOk = noaaResult !== null
+
+  state.liveFeeds.usgsLive = usgsOk
+  state.liveFeeds.nasaLive = nasaOk
+  state.liveFeeds.adsbLive = adsbOk
+  state.liveFeeds.issLive = issOk
+  state.liveFeeds.noaaLive = noaaOk
+
   let okCount = 0
+  const failedFeeds: string[] = []
   const summaryParts: string[] = []
 
   if (usgsResult !== null) {
@@ -1317,6 +1434,7 @@ export async function syncLiveTelemetry(
         ev.visibility = issFix.visibility
         ev.footprintKm = issFix.footprintKm
         ev.liveSource = true
+        ev.metricUnit = "km/s"
         ev.progress = recalibrateOrbit(
           ev.id,
           issFix.latitude,
@@ -1346,9 +1464,28 @@ export async function syncLiveTelemetry(
     summaryParts.push(`Kp ${noaa.latestKp.toFixed(2)}`)
   }
 
-  state.liveFeeds.status = okCount >= 4 ? "live" : okCount >= 1 ? "partial" : "simulated"
+  if (!usgsOk) {
+    failedFeeds.push("USGS unavailable")
+  }
+  if (!nasaOk) {
+    failedFeeds.push("NASA unavailable")
+  }
+  if (!adsbOk) {
+    failedFeeds.push("ADSB unavailable")
+  }
+  if (!issOk) {
+    failedFeeds.push("ISS unavailable")
+  }
+  if (!noaaOk) {
+    failedFeeds.push("NOAA unavailable")
+  }
+
+  state.liveFeeds.feedsOk = okCount
+  state.liveFeeds.feedsTotal = TOTAL_LIVE_FEEDS
+  state.liveFeeds.status =
+    okCount === TOTAL_LIVE_FEEDS ? "live" : okCount > 0 ? "partial" : "simulated"
   state.liveFeeds.lastSyncUtc = `${clockStr} UTC`
-  state.liveFeeds.lastError = errors.length > 0 ? errors.join(" · ") : ""
+  state.liveFeeds.lastError = failedFeeds.length > 0 ? failedFeeds.join(" · ") : ""
 
   const summary =
     summaryParts.length > 0

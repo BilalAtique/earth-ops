@@ -5,6 +5,13 @@ export type InspectorTab = "telemetry" | "chart" | "stats"
 export type ActionSource = "user" | "agent" | "system"
 export type FeedStatus = "simulated" | "syncing" | "live" | "partial"
 
+export interface TrackObservation {
+  lat: number
+  lon: number
+  value: number
+  timeUtc: string
+}
+
 export interface GlobeEvent {
   id: string
   category: EventCategory
@@ -37,16 +44,26 @@ export interface GlobeEvent {
   headingDeg: number | undefined
   aircraftType: string | undefined
   squawk: string | undefined
+  /** Real historical timestamped track observations (e.g., NASA EONET storm geometry[]). */
+  trackPoints: TrackObservation[] | undefined
+  /** Real unit for trackPoints / history values (e.g. "kt", "Mw", "km/s"). */
+  metricUnit: string | undefined
   /** 12-point telemetry history for sparkline display. */
   history: number[]
 }
 
 export interface LiveFeedTelemetry {
   status: FeedStatus
+  feedsOk: number
+  feedsTotal: number
+  usgsLive: boolean
+  nasaLive: boolean
+  adsbLive: boolean
+  issLive: boolean
+  noaaLive: boolean
   usgsCount: number
   nasaCount: number
   adsbCount: number
-  issLive: boolean
   issVisibility: string
   kpIndex: number
   kpLabel: string
@@ -87,6 +104,7 @@ export interface CameraTarget {
 export interface EarthOpsState {
   seed: number
   elapsedMs: number
+  /** Seconds since 00:00:00 UTC at app start (real wall-clock UTC in live mode). */
   utcOffsetSec: number
   /** Hours offset from real UTC solar terminator (-12..12; 0 = live UTC sun). */
   solarOffsetHours: number
@@ -103,6 +121,8 @@ export interface EarthOpsState {
   inspectorTab: InspectorTab
   /** Optional pinned Reference A event id for the 3D Great-Circle Geodesic Ruler (A <-> B). */
   pinnedEventId: string | null
+  /** Timestamp (state.elapsedMs) when the current A<->B geodesic ruler began drawing (for 450ms animation). */
+  rulerDrawStartedAtMs: number
   visualMode: VisualMode
   category: TelemetryCategory
   searchQuery: string
@@ -116,7 +136,10 @@ export interface EarthOpsState {
   /** Category byte per logLine: 0=quake, 1=flight, 2=orbit, 3=cable, 4=hazard. */
   logKinds: Uint8Array
   logScrollOffset: number
+  /** Honest full-query filter duration in ms (preserved until next query change). */
   lastFilterMs: number
+  /** True while an incremental/full filter pass is still in progress. */
+  filterScanning: boolean
   totalIngested: number
   agentLog: AgentLogEntry[]
   nextLogId: number

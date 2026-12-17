@@ -6,7 +6,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 WIDTH = 1920
 HEIGHT = 1080
-FPS = 30
+FPS = 60
 COLS = 136
 ROWS = 38
 
@@ -16,12 +16,12 @@ TERM_W = COLS * CELL_W  # 1768
 TERM_H = ROWS * CELL_H  # 912
 
 PAD_X = 14
-PAD_Y = 10
-TITLEBAR_H = 36
+PAD_Y = 8
+TITLEBAR_H = 34
 WIN_W = TERM_W + PAD_X * 2  # 1796
-WIN_H = TITLEBAR_H + TERM_H + PAD_Y * 2  # 968
+WIN_H = TITLEBAR_H + TERM_H + PAD_Y * 2  # 962
 WIN_X = (WIDTH - WIN_W) // 2  # 62
-WIN_Y = 24
+WIN_Y = 18
 
 TERM_X = WIN_X + PAD_X
 TERM_Y = WIN_Y + TITLEBAR_H + PAD_Y
@@ -44,14 +44,17 @@ FONT_REG = load_font("/System/Library/Fonts/Menlo.ttc", 17, 0) or ImageFont.load
 FONT_BOLD = load_font("/System/Library/Fonts/Menlo.ttc", 17, 1) or FONT_REG
 FONT_UNI = load_font("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 17, 0) or FONT_REG
 FONT_TITLE = load_font("/System/Library/Fonts/SFNSMono.ttf", 14, 0) or FONT_REG
-FONT_TAG = load_font("/System/Library/Fonts/Menlo.ttc", 15, 1) or FONT_BOLD
-FONT_CAP = load_font("/System/Library/Fonts/SFNSMono.ttf", 21, 0) or FONT_BOLD
+# Bold 38px mobile-readable caption font (per GPT Astra 6.3 review!)
+FONT_CAP = (
+    load_font("/System/Library/Fonts/SFNS.ttf", 38, 0)
+    or load_font("/System/Library/Fonts/HelveticaNeue.ttc", 38, 1)
+    or load_font("/System/Library/Fonts/Menlo.ttc", 34, 1)
+    or FONT_BOLD
+)
 
-UNI_CHARS = set("◉○●◐◌✕▲▼‹›▪▸→←↔·°")
+UNI_CHARS = set("◉○●◐◌✕✓▲▼‹›▪▸→←↔·°")
 SPARK_LEVELS = {"▁": 1, "▂": 2, "▃": 3, "▄": 4, "▅": 5, "▆": 6, "▇": 7, "█": 8}
 METER_LEVELS = {"▏": 1, "▎": 2, "▍": 3, "▌": 4, "▋": 5, "▊": 6, "▉": 7}
-
-# Dark glass pill colors drawn inside the globe pane get 62% alpha blending instead of opaque rectangles!
 GLASS_BGS = {"#080d16", "#0b1220", "#0a111d", "#07101c", "#0c1524", "#0d1624", "#09101c", "#060b14"}
 
 HEX_CACHE = {}
@@ -71,7 +74,7 @@ def parse_color(val, fallback):
     return fallback
 
 def dim_color(rgb):
-    return (int(rgb[0] * 0.58), int(rgb[1] * 0.58), int(rgb[2] * 0.58))
+    return (int(rgb[0] * 0.56), int(rgb[1] * 0.56), int(rgb[2] * 0.56))
 
 def blend(a, b, t):
     return (
@@ -80,19 +83,19 @@ def blend(a, b, t):
         int(a[2] + (b[2] - a[2]) * t),
     )
 
-def build_stage_backdrop():
+def build_stage_backdrop(feeds_badge):
     img = Image.new("RGB", (WIDTH, HEIGHT), (5, 9, 16))
     px = img.load()
     for y in range(HEIGHT):
         t = y / HEIGHT
-        base_r = int(5 + 5 * t)
-        base_g = int(9 + 9 * t)
-        base_b = int(17 + 16 * t)
+        base_r = int(5 + 4 * t)
+        base_g = int(9 + 8 * t)
+        base_b = int(17 + 14 * t)
         for x in range(WIDTH):
-            dx = (x - WIDTH * 0.45) / (WIDTH * 0.55)
-            dy = (y - HEIGHT * 0.45) / (HEIGHT * 0.6)
+            dx = (x - WIDTH * 0.48) / (WIDTH * 0.55)
+            dy = (y - HEIGHT * 0.44) / (HEIGHT * 0.6)
             d2 = dx * dx + dy * dy
-            glow = max(0.0, 1.0 - d2) * 16.0
+            glow = max(0.0, 1.0 - d2) * 14.0
             px[x, y] = (
                 min(255, int(base_r + glow * 0.25)),
                 min(255, int(base_g + glow * 0.85)),
@@ -100,11 +103,11 @@ def build_stage_backdrop():
             )
 
     draw = ImageDraw.Draw(img)
-    for i in range(10, 0, -1):
+    for i in range(9, 0, -1):
         shade = 4 + i
         draw.rounded_rectangle(
-            [WIN_X - i, WIN_Y - i + 4, WIN_X + WIN_W + i, WIN_Y + WIN_H + i + 6],
-            radius=16 + i // 2,
+            [WIN_X - i, WIN_Y - i + 3, WIN_X + WIN_W + i, WIN_Y + WIN_H + i + 5],
+            radius=15 + i // 2,
             outline=(shade, shade + 3, shade + 8),
             width=2,
         )
@@ -136,28 +139,27 @@ def build_stage_backdrop():
         cx = WIN_X + 22 + idx * 20
         draw.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill=col)
 
-    title_str = "earth-ops — ./earth-ops (Ghostty · Native Retina HD)"
+    title_str = "earth-ops — ./earth-ops"
     tb = draw.textbbox((0, 0), title_str, font=FONT_TITLE)
     tw = tb[2] - tb[0]
     draw.text(
-        (WIN_X + (WIN_W - tw) // 2, WIN_Y + 10),
+        (WIN_X + (WIN_W - tw) // 2, WIN_Y + 9),
         title_str,
         font=FONT_TITLE,
         fill=(148, 163, 184),
     )
 
-    badge_str = "5 LIVE FEEDS · RETINA HD · MCP"
-    bb = draw.textbbox((0, 0), badge_str, font=FONT_TITLE)
+    bb = draw.textbbox((0, 0), feeds_badge, font=FONT_TITLE)
     bw = bb[2] - bb[0]
     bx = WIN_X + WIN_W - bw - 22
     draw.rounded_rectangle(
-        [bx - 10, WIN_Y + 7, WIN_X + WIN_W - 12, WIN_Y + TITLEBAR_H - 7],
+        [bx - 10, WIN_Y + 6, WIN_X + WIN_W - 12, WIN_Y + TITLEBAR_H - 6],
         radius=6,
         fill=(10, 38, 32),
         outline=(52, 211, 153),
         width=1,
     )
-    draw.text((bx, WIN_Y + 10), badge_str, font=FONT_TITLE, fill=(52, 211, 153))
+    draw.text((bx, WIN_Y + 9), feeds_badge, font=FONT_TITLE, fill=(52, 211, 153))
     return img
 
 def draw_vector_char(draw, ch, px, py, fg, bg, inside_globe=False, bg_s="default"):
@@ -169,14 +171,14 @@ def draw_vector_char(draw, ch, px, py, fg, bg, inside_globe=False, bg_s="default
 
     if ch == "▀":
         if bg != DEFAULT_BG:
-            draw.rectangle([px, mid_y, x2, y2], fill=bg)
-        draw.rectangle([px, py, x2, mid_y - 1], fill=fg)
+            draw.rectangle([px, mid_y, x2, y2], fill=(bg[0], bg[1], bg[2], 255))
+        draw.rectangle([px, py, x2, mid_y - 1], fill=(fg[0], fg[1], fg[2], 255))
         return True
 
     def paint_bg():
         if bg_s != "default" and bg != DEFAULT_BG:
             if inside_globe and bg_s in GLASS_BGS:
-                draw.rectangle([px, py, x2, y2], fill=(bg[0], bg[1], bg[2], 155))
+                draw.rectangle([px, py, x2, y2], fill=(bg[0], bg[1], bg[2], 165))
             else:
                 draw.rectangle([px, py, x2, y2], fill=(bg[0], bg[1], bg[2], 255))
 
@@ -240,6 +242,11 @@ def draw_vector_char(draw, ch, px, py, fg, bg, inside_globe=False, bg_s="default
         paint_bg()
         draw.line([(x2, py + 1), (x2, y2 - 1)], fill=fg4, width=1)
         return True
+    if ch == "┤":
+        paint_bg()
+        draw.line([(cx, py), (cx, y2)], fill=fg4, width=1)
+        draw.line([(px, cy), (cx, cy)], fill=fg4, width=1)
+        return True
     if ch in ("┌", "╭"):
         paint_bg()
         draw.line([(cx, cy), (x2, cy)], fill=fg4, width=1)
@@ -299,13 +306,11 @@ def draw_vector_char(draw, ch, px, py, fg, bg, inside_globe=False, bg_s="default
         draw.line([(x2 - 1, cy), (x2 - 4, cy + 3)], fill=fg4, width=1)
         return True
 
-    # Pixel-exact 2x4 vector Braille dots for tui's createChart()!
     cp = ord(ch)
     if 0x2800 <= cp <= 0x28FF:
         paint_bg()
         bits = cp - 0x2800
         if bits:
-            # Braille bit order: col0=[0,1,2,6], col1=[3,4,5,7]
             dot_map = (
                 (0x01, 0, 0), (0x02, 0, 1), (0x04, 0, 2), (0x40, 0, 3),
                 (0x08, 1, 0), (0x10, 1, 1), (0x20, 1, 2), (0x80, 1, 3),
@@ -317,65 +322,56 @@ def draw_vector_char(draw, ch, px, py, fg, bg, inside_globe=False, bg_s="default
                     draw.rectangle([dx - 1, dy - 1, dx + 1, dy + 1], fill=fg4)
         return True
 
-    if ch == "┤":
-        paint_bg()
-        draw.line([(cx, py), (cx, y2)], fill=fg4, width=1)
-        draw.line([(px, cy), (cx, cy)], fill=fg4, width=1)
-        return True
-
     return False
 
-def draw_caption_pill(draw, tag, caption, accent_hex):
+def draw_bold_caption(draw, caption, accent_hex):
+    """Bold 38px mobile-readable headline caption with sleek accent indicator dot."""
     accent = parse_color(accent_hex, (34, 211, 238))
-    tb = draw.textbbox((0, 0), tag, font=FONT_TAG)
     cb = draw.textbbox((0, 0), caption, font=FONT_CAP)
-    tag_w = tb[2] - tb[0] + 22
     cap_w = cb[2] - cb[0]
-    total_w = tag_w + 18 + cap_w + 36
-    pill_h = 46
-    x0 = (WIDTH - total_w) // 2
-    y0 = WIN_Y + WIN_H + 20
+    cap_h = cb[3] - cb[1]
+    dot_r = 7
+    gap = 18
+    pad_x = 34
+    pill_w = pad_x * 2 + dot_r * 2 + gap + cap_w
+    pill_h = 66
+    x0 = (WIDTH - pill_w) // 2
+    y0 = WIN_Y + WIN_H + 17
 
     draw.rounded_rectangle(
-        [x0, y0, x0 + total_w, y0 + pill_h],
-        radius=23,
-        fill=(12, 18, 32, 255),
-        outline=(44, 66, 98, 255),
-        width=1,
+        [x0, y0, x0 + pill_w, y0 + pill_h],
+        radius=33,
+        fill=(10, 16, 29, 245),
+        outline=(accent[0], accent[1], accent[2], 190),
+        width=2,
     )
-    tx0 = x0 + 10
-    ty0 = y0 + 8
-    draw.rounded_rectangle(
-        [tx0, ty0, tx0 + tag_w, y0 + pill_h - 8],
-        radius=15,
-        fill=(int(accent[0] * 0.18), int(accent[1] * 0.18), int(accent[2] * 0.18), 255),
-        outline=(accent[0], accent[1], accent[2], 255),
-        width=1,
-    )
-    draw.text((tx0 + 11, ty0 + 6), tag, font=FONT_TAG, fill=(accent[0], accent[1], accent[2], 255))
-    draw.text((tx0 + tag_w + 16, y0 + 10), caption, font=FONT_CAP, fill=(236, 242, 252, 255))
+    dcx = x0 + pad_x + dot_r
+    dcy = y0 + pill_h // 2
+    draw.ellipse([dcx - dot_r, dcy - dot_r, dcx + dot_r, dcy + dot_r], fill=(accent[0], accent[1], accent[2], 255))
+    ty = y0 + (pill_h - cap_h) // 2 - cb[1]
+    draw.text((dcx + dot_r + gap, ty), caption, font=FONT_CAP, fill=(245, 249, 255, 255))
 
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     demo_dir = os.path.join(repo_root, "demo")
     os.makedirs(os.path.join(demo_dir, "frames"), exist_ok=True)
-    base = build_stage_backdrop()
 
     with open(os.path.join(demo_dir, "frames.jsonl"), "r", encoding="utf-8") as f:
         lines = f.readlines()
     total = len(lines)
-    print(f"Rendering {total} V4 cinema HD frames at {WIDTH}x{HEIGHT} @ {FPS}fps...", flush=True)
+    first = json.loads(lines[0])
+    base = build_stage_backdrop(first.get("feedsBadge", "LIVE · RETINA HD · MCP"))
+    print(f"Rendering {total} V5 1:1 native-pixel frames at {WIDTH}x{HEIGHT} @ {FPS}fps...", flush=True)
 
     globe_file = open(os.path.join(demo_dir, "globe.rgba"), "rb")
 
     key_indices = {
-        35,     # Beat 1: Full-Screen Orbital Theater + 3D Moon + NASA Blue/Black Marble
-        155,    # Beat 3: Ctrl+K Spotlight Command Palette
-        295,    # Beat 4: Live Military ADS-B + 3D Great-Circle Geodesic Ruler A<->B!
-        420,    # Beat 5: Live NASA EONET Cyclone + 2x4 Braille createChart()!
-        545,    # Beat 6: Night-Ops + 100k FLIGHT instant filter
-        660,    # Beat 7: Thermal IR + Live ISS + PLANET Stats tab
-        max(0, total - 20),  # Beat 8: Outro Full-Screen Theater Solar Terminator sweep
+        25,     # Beat 1: Full-Screen Theater + 3D Moon ("This is a terminal.")
+        195,    # Beat 2: Dimmed Spotlight Ctrl+K Palette + 6 results + target preview ("Type to fly anywhere.")
+        420,    # Beat 3: Animated 3D Geodesic Ruler A<->B + photon pulse + Live ADS-B ("Measure across Earth.")
+        680,    # Beat 4: Razor-sharp 1px NIGHT-OPS laser coastlines + honest 100k filter ("100,000 rows, live.")
+        860,    # Beat 5: Dark-stroked THERMAL IR + Live ISS + genuine 72h NOAA Kp Braille Chart ("Track the ISS live.")
+        max(0, total - 15),  # Beat 6: Outro Theater loop pose ("Built with tui-sdk.dev")
     }
 
     out_mp4 = os.path.join(demo_dir, "earth-ops-demo.mp4")
@@ -401,17 +397,17 @@ def main():
         frame_data = json.loads(raw)
         img = base.copy()
 
-        # Composite dynamic-rect HD RGBA 3D globe directly inside the current spring-sized globe pane!
+        # Composite FULL 1:1 native-resolution RGBA 3D globe (ZERO bilinear upscaling blur!)
         g = frame_data["globe"]
         g_bytes = globe_file.read(g["w"] * g["h"] * 4)
         if len(g_bytes) == g["w"] * g["h"] * 4 and g["cols"] > 0 and g["rows"] > 0:
             globe_img = Image.frombytes("RGBA", (g["w"], g["h"]), g_bytes).convert("RGB")
             dest_w = g["cols"] * CELL_W
             dest_h = g["rows"] * CELL_H
-            globe_scaled = globe_img.resize((dest_w, dest_h), Image.Resampling.BILINEAR)
-            img.paste(globe_scaled, (TERM_X + g["x"] * CELL_W, TERM_Y + g["y"] * CELL_H))
+            if globe_img.size != (dest_w, dest_h):
+                globe_img = globe_img.resize((dest_w, dest_h), Image.Resampling.BILINEAR)
+            img.paste(globe_img, (TERM_X + g["x"] * CELL_W, TERM_Y + g["y"] * CELL_H))
 
-        # Use RGBA overlay canvas so frosted glass pills over the HD globe alpha-blend smoothly!
         overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         gx0, gy0 = g["x"], g["y"]
@@ -442,7 +438,7 @@ def main():
 
                 if bg_s != "default" and bg != DEFAULT_BG:
                     if inside_globe and bg_s in GLASS_BGS:
-                        draw.rectangle([px, py, px + CELL_W - 1, py + CELL_H - 1], fill=(bg[0], bg[1], bg[2], 155))
+                        draw.rectangle([px, py, px + CELL_W - 1, py + CELL_H - 1], fill=(bg[0], bg[1], bg[2], 165))
                     else:
                         draw.rectangle([px, py, px + CELL_W - 1, py + CELL_H - 1], fill=(bg[0], bg[1], bg[2], 255))
 
@@ -455,14 +451,14 @@ def main():
                     if flags & 16:
                         draw.line([(px, py + CELL_H // 2), (px + CELL_W - 1, py + CELL_H // 2)], fill=fg4, width=1)
 
-        draw_caption_pill(draw, frame_data["tag"], frame_data["caption"], frame_data["accent"])
+        draw_bold_caption(draw, frame_data["caption"], frame_data["accent"])
         composited = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
         if idx in key_indices:
-            composited.save(os.path.join(demo_dir, "frames", f"v4-{idx:04d}.png"))
+            composited.save(os.path.join(demo_dir, "frames", f"v5-{idx:04d}.png"))
 
         proc.stdin.write(composited.tobytes())
-        if (idx + 1) % 100 == 0 or idx + 1 == total:
+        if (idx + 1) % 150 == 0 or idx + 1 == total:
             print(f"  rendered {idx + 1}/{total} frames", flush=True)
 
     globe_file.close()

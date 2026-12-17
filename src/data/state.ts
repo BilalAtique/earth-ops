@@ -23,7 +23,6 @@ const MAX_AGENT_LOG_ENTRIES = 60
 const DEFAULT_CAMERA_LAT = 24
 const DEFAULT_CAMERA_LON = 138
 const DEFAULT_CAMERA_ZOOM = 1.0
-const INITIAL_UTC_OFFSET_SEC = 21 * 3600 + 42 * 60 + 15
 
 function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value
@@ -45,18 +44,28 @@ function findEventById(events: readonly GlobeEvent[], id: string): GlobeEvent | 
   return null
 }
 
-function findLargestQuake(events: readonly GlobeEvent[]): GlobeEvent | null {
-  let best: GlobeEvent | null = null
+function findLargestQuake(
+  events: readonly GlobeEvent[],
+  preferLive: boolean = false,
+): GlobeEvent | null {
+  let bestLive: GlobeEvent | null = null
+  let bestAny: GlobeEvent | null = null
   for (let i = 0; i < events.length; i++) {
     const ev = events[i]!
     if (ev.category !== "quake") {
       continue
     }
-    if (best === null || ev.severity > best.severity) {
-      best = ev
+    if (ev.liveSource === true && (bestLive === null || ev.severity > bestLive.severity)) {
+      bestLive = ev
+    }
+    if (bestAny === null || ev.severity > bestAny.severity) {
+      bestAny = ev
     }
   }
-  return best
+  if (preferLive && bestLive !== null) {
+    return bestLive
+  }
+  return bestAny
 }
 
 function findTopHazard(events: readonly GlobeEvent[]): GlobeEvent | null {
@@ -150,16 +159,25 @@ export function eventMatchesQuery(
 export function createInitialEarthOpsState(
   seed: number = 2026,
   demoMode: boolean = false,
+  fixedUtcSec?: number,
 ): EarthOpsState {
   const normalizedSeed = seed >>> 0
   const events = createInitialGlobeEvents(normalizedSeed)
   const archive = generateTelemetryArchive(normalizedSeed, ARCHIVE_INITIAL_COUNT)
   const flagship = findLargestQuake(events) ?? events[0]!
+  let utcOffsetSec: number
+  if (fixedUtcSec !== undefined) {
+    utcOffsetSec = fixedUtcSec
+  } else {
+    const now = new Date()
+    utcOffsetSec =
+      now.getUTCHours() * 3600 + now.getUTCMinutes() * 60 + now.getUTCSeconds()
+  }
 
   return {
     seed: normalizedSeed,
     elapsedMs: 0,
-    utcOffsetSec: INITIAL_UTC_OFFSET_SEC,
+    utcOffsetSec,
     solarOffsetHours: 0,
     hdRender: true,
     theaterMode: false,
@@ -168,6 +186,7 @@ export function createInitialEarthOpsState(
     paletteQuery: "",
     inspectorTab: "telemetry",
     pinnedEventId: null,
+    rulerDrawStartedAtMs: 0,
     visualMode: "optical",
     category: "all",
     searchQuery: "",
@@ -193,10 +212,16 @@ export function createInitialEarthOpsState(
     },
     liveFeeds: {
       status: "simulated",
+      feedsOk: 0,
+      feedsTotal: 5,
+      usgsLive: false,
+      nasaLive: false,
+      adsbLive: false,
+      issLive: false,
+      noaaLive: false,
       usgsCount: 0,
       nasaCount: 0,
       adsbCount: 0,
-      issLive: false,
       issVisibility: "DAYLIGHT",
       kpIndex: 3.3,
       kpLabel: "QUIET",
@@ -212,6 +237,7 @@ export function createInitialEarthOpsState(
     logKinds: archive.kinds,
     logScrollOffset: 0,
     lastFilterMs: 0,
+    filterScanning: false,
     totalIngested: archive.lines.length,
     agentLog: [
       {
@@ -273,7 +299,7 @@ export function createEarthOpsActions(
   }
 
   function appendLiveTelemetryLine(): void {
-    const clockSec = state.utcOffsetSec + Math.floor(state.elapsedMs / 1000)
+    const clockSec = Math.floor(state.utcOffsetSec + state.elapsedMs / 1000)
     const entry = formatLiveTelemetryLine(rng, state.events, clockSec)
     const nextIdx = state.logLines.length
     if (nextIdx >= state.logKinds.length) {
@@ -290,6 +316,9 @@ export function createEarthOpsActions(
   function stepSparklineHistories(): void {
     for (let i = 0; i < state.events.length; i++) {
       const ev = state.events[i]!
+      if (ev.liveSource === true || ev.trackPoints !== undefined) {
+        continue
+      }
       const history = ev.history
       if (history.length === 0) {
         continue
@@ -327,7 +356,15 @@ export function createEarthOpsActions(
     if (ev === null) {
       return
     }
+    const prevSelected = state.selectedEventId
     state.selectedEventId = ev.id
+    if (
+      prevSelected !== ev.id &&
+      state.pinnedEventId !== null &&
+      state.pinnedEventId !== ev.id
+    ) {
+      state.rulerDrawStartedAtMs = state.elapsedMs
+    }
     if (slewCamera) {
       state.camera.lat = clamp(ev.lat, -85, 85)
       state.camera.lon = wrapLon(ev.lon)
@@ -412,6 +449,7 @@ export function createEarthOpsActions(
       return
     }
     state.pinnedEventId = ev.id
+    state.rulerDrawStartedAtMs = state.elapsedMs
     recordAction(
       source,
       `PIN ${ev.code}`,
@@ -559,12 +597,20 @@ export function createEarthOpsActions(
   }
 
   function lockLargestQuake(source: ActionSource): void {
-    const quake = findLargestQuake(state.events)
+    const quake = findLargestQuake(state.events, state.liveFeeds.usgsLive)
     if (quake === null) {
       return
     }
     state.layers.quakes = true
+    const prevSelected = state.selectedEventId
     state.selectedEventId = quake.id
+    if (
+      prevSelected !== quake.id &&
+      state.pinnedEventId !== null &&
+      state.pinnedEventId !== quake.id
+    ) {
+      state.rulerDrawStartedAtMs = state.elapsedMs
+    }
     state.camera.lat = clamp(quake.lat, -85, 85)
     state.camera.lon = wrapLon(quake.lon)
     state.camera.zoom = 1.24
@@ -583,7 +629,15 @@ export function createEarthOpsActions(
       return
     }
     state.layers.hazards = true
+    const prevSelected = state.selectedEventId
     state.selectedEventId = hazard.id
+    if (
+      prevSelected !== hazard.id &&
+      state.pinnedEventId !== null &&
+      state.pinnedEventId !== hazard.id
+    ) {
+      state.rulerDrawStartedAtMs = state.elapsedMs
+    }
     state.camera.lat = clamp(hazard.lat, -85, 85)
     state.camera.lon = wrapLon(hazard.lon)
     state.camera.zoom = 1.24
@@ -602,7 +656,15 @@ export function createEarthOpsActions(
     if (target === null) {
       return
     }
+    const prevSelected = state.selectedEventId
     state.selectedEventId = target.id
+    if (
+      prevSelected !== target.id &&
+      state.pinnedEventId !== null &&
+      state.pinnedEventId !== target.id
+    ) {
+      state.rulerDrawStartedAtMs = state.elapsedMs
+    }
     state.camera.lat = clamp(target.lat, -85, 85)
     state.camera.lon = wrapLon(target.lon)
     state.camera.zoom = 1.24
@@ -623,7 +685,15 @@ export function createEarthOpsActions(
       return
     }
     state.layers.orbits = true
+    const prevSelected = state.selectedEventId
     state.selectedEventId = iss.id
+    if (
+      prevSelected !== iss.id &&
+      state.pinnedEventId !== null &&
+      state.pinnedEventId !== iss.id
+    ) {
+      state.rulerDrawStartedAtMs = state.elapsedMs
+    }
     state.camera.lat = clamp(iss.lat, -85, 85)
     state.camera.lon = wrapLon(iss.lon)
     state.camera.zoom = 1.18

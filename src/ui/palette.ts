@@ -26,11 +26,13 @@ import {
   type GlobeEvent,
 } from "../types.ts"
 
-const BG_BACKDROP: StyleInput = { bg: "#05090f" }
+const SCRIM_DIM_STYLE: StyleInput = { fg: "#2a3a4d", bg: "#04080e", dim: true }
+const BG_BACKDROP: StyleInput = { bg: "#04080e" }
 const BG_MODAL: StyleInput = { bg: "#0c121b" }
 const BG_INPUT: StyleInput = { bg: "#111b2a" }
 const BG_ROW: StyleInput = { bg: "#0c121b" }
 const BG_HIGHLIGHT: StyleInput = { bg: "#172a42" }
+const BG_PREVIEW: StyleInput = { bg: "#0f1928" }
 
 const BORDER_STYLE: StyleInput = { fg: "#22d3ee", bg: "#0c121b" }
 const PROMPT_STYLE: StyleInput = { fg: "#22d3ee", bg: "#111b2a", bold: true }
@@ -39,6 +41,16 @@ const COUNT_STYLE: StyleInput = { fg: "#34d399", bg: "#111b2a", bold: true }
 const RULE_STYLE: StyleInput = { fg: "#1e2e40", bg: "#0c121b" }
 const EMPTY_STYLE: StyleInput = { fg: "#64748b", bg: "#0c121b" }
 const FOOTER_STYLE: StyleInput = { fg: "#94a3b8", bg: "#0c121b" }
+
+const PREVIEW_NAME_STYLE: StyleInput = { fg: "#f8fafc", bg: "#0f1928", bold: true }
+const PREVIEW_COORD_STYLE: StyleInput = { fg: "#e2e8f0", bg: "#0f1928", bold: true }
+const PREVIEW_META_STYLE: StyleInput = { fg: "#94a3b8", bg: "#0f1928" }
+const PREVIEW_CMD_DETAIL: StyleInput = { fg: "#67e8f9", bg: "#0f1928", bold: true }
+const PREVIEW_BADGE_LIVE: StyleInput = { fg: "#06140e", bg: "#10b981", bold: true }
+const PREVIEW_BADGE_NASA: StyleInput = { fg: "#1a0a05", bg: "#fb923c", bold: true }
+const PREVIEW_BADGE_ADSB: StyleInput = { fg: "#1a1004", bg: "#ffd147", bold: true }
+const PREVIEW_BADGE_CMD: StyleInput = { fg: "#071018", bg: "#22d3ee", bold: true }
+const PREVIEW_BADGE_SIM: StyleInput = { fg: "#94a3b8", bg: "#1e293b", bold: true }
 
 const CMD_BADGE_STYLE: StyleInput = { fg: "#22d3ee", bg: "#0c121b", bold: true }
 const CMD_BADGE_HI: StyleInput = { fg: "#67e8f9", bg: "#172a42", bold: true }
@@ -58,6 +70,7 @@ interface PaletteEntry {
   searchText: string
   isCommand: boolean
   category: EventCategory | null
+  event: GlobeEvent | null
 }
 
 interface CommandSpec {
@@ -248,6 +261,7 @@ function buildCatalog(events: readonly GlobeEvent[]): {
       searchText,
       isCommand: true,
       category: null,
+      event: null,
     })
     lines.push(searchText)
   }
@@ -270,6 +284,7 @@ function buildCatalog(events: readonly GlobeEvent[]): {
       searchText,
       isCommand: false,
       category: ev.category,
+      event: ev,
     })
     lines.push(searchText)
   }
@@ -348,6 +363,154 @@ function executePaletteValue(
   }
 }
 
+function formatPreviewCoords(lat: number, lon: number): string {
+  const latDir = lat >= 0 ? "N" : "S"
+  const lonDir = lon >= 0 ? "E" : "W"
+  return `${Math.abs(lat).toFixed(1)}°${latDir} ${Math.abs(lon).toFixed(1)}°${lonDir}`
+}
+
+function formatPreviewAlt(altKm: number): string {
+  if (altKm <= 0.05) {
+    return "SURFACE"
+  }
+  if (altKm < 30) {
+    return `${altKm.toFixed(1)}km`
+  }
+  return `${Math.round(altKm)}km`
+}
+
+function dimDashboardScrim(frame: Frame, rect: Rect): void {
+  const cells = frame.cells
+  const scrimStyle = frame.styles.style(SCRIM_DIM_STYLE)
+  const x0 = Math.max(0, rect.x)
+  const y0 = Math.max(0, rect.y)
+  const x1 = Math.min(cells.columns, rect.x + rect.columns)
+  const y1 = Math.min(cells.rows, rect.y + rect.rows)
+  const stride = cells.columns
+  for (let row = y0; row < y1; row++) {
+    const rowBase = row * stride
+    for (let col = x0; col < x1; col++) {
+      const idx = rowBase + col
+      const code = cells.chars[idx] ?? 0
+      // Preserve kitty graphics protocol placeholder cells (stored as clusters)
+      if (code >= 0x80000000) {
+        continue
+      }
+      cells.styles[idx] = scrimStyle
+    }
+  }
+}
+
+function drawTargetPreview(
+  frame: Frame,
+  rect: Rect,
+  entry: PaletteEntry | null,
+  trimmedQuery: string,
+  state: EarthOpsState,
+): void {
+  if (rect.columns < 8 || rect.rows <= 0) {
+    return
+  }
+  paint(frame, rect, BG_PREVIEW)
+  const y0 = rect.y
+  const y1 = rect.y + 1
+  const rightEdge = rect.x + rect.columns
+
+  if (entry === null) {
+    const line1 =
+      trimmedQuery.length > 0
+        ? `No matching target or command for "${trimmedQuery}"`
+        : "No commands or targets indexed."
+    text(frame, rect.x + 1, y0, truncate(line1, Math.max(0, rect.columns - 2)), PREVIEW_META_STYLE, rect)
+    if (rect.rows >= 2) {
+      text(
+        frame,
+        rect.x + 1,
+        y1,
+        truncate("Try: quake, cyclone, ISS, thermal, theater, ruler, or sync", Math.max(0, rect.columns - 2)),
+        PREVIEW_META_STYLE,
+        rect,
+      )
+    }
+    return
+  }
+
+  if (entry.isCommand || entry.event === null) {
+    const badge = "[COMMAND]"
+    let rx = text(frame, rect.x + 1, y0, badge, PREVIEW_BADGE_CMD, rect)
+    rx = text(frame, rx, y0, " ", BG_PREVIEW, rect)
+    const detailStr = entry.detail.length > 0 ? ` ${entry.detail}` : ""
+    const detailW = widthOf(detailStr)
+    const reserve = detailW > 0 && rightEdge - rx > detailW + 8 ? detailW + 1 : 0
+    const titleRoom = Math.max(0, rightEdge - 1 - rx - reserve)
+    if (titleRoom > 0) {
+      text(frame, rx, y0, truncate(entry.body, titleRoom), PREVIEW_NAME_STYLE, rect)
+    }
+    if (reserve > 0) {
+      text(frame, rightEdge - 1 - detailW, y0, detailStr, PREVIEW_CMD_DETAIL, rect)
+    }
+    if (rect.rows >= 2) {
+      const orbitStr = `${formatPreviewCoords(state.liveLat, state.liveLon)} · ${state.liveZoom.toFixed(2)}x`
+      const line2 = `ORBIT ${orbitStr} · Enter to execute command`
+      text(frame, rect.x + 1, y1, truncate(line2, Math.max(0, rect.columns - 2)), PREVIEW_META_STYLE, rect)
+    }
+    return
+  }
+
+  const ev = entry.event
+  const isLiveAdsb =
+    ev.liveSource === true &&
+    (ev.category === "flight" ||
+      ev.aircraftType !== undefined ||
+      ev.squawk !== undefined)
+  const isLiveNasa = ev.liveSource === true && ev.category === "hazard"
+
+  let srcBadge = "[SIM]"
+  let srcBadgeStyle = PREVIEW_BADGE_SIM
+  if (isLiveAdsb) {
+    srcBadge = "[ADS-B LIVE]"
+    srcBadgeStyle = PREVIEW_BADGE_ADSB
+  } else if (isLiveNasa) {
+    srcBadge = "[NASA LIVE]"
+    srcBadgeStyle = PREVIEW_BADGE_NASA
+  } else if (ev.liveSource === true) {
+    srcBadge = "[LIVE]"
+    srcBadgeStyle = PREVIEW_BADGE_LIVE
+  }
+
+  const metricStyle: StyleInput = {
+    fg: CATEGORY_COLOR[ev.category],
+    bg: "#0f1928",
+    bold: true,
+  }
+
+  // Preview Row 1: [SOURCE BADGE] Name · Region     Metric
+  let rx = text(frame, rect.x + 1, y0, srcBadge, srcBadgeStyle, rect)
+  rx = text(frame, rx, y0, " ", BG_PREVIEW, rect)
+  const metricStr = ev.metricLabel
+  const metricW = widthOf(metricStr)
+  const reserve = metricW > 0 && rightEdge - 1 - rx > metricW + 8 ? metricW + 2 : 0
+  const nameRoom = Math.max(0, rightEdge - 1 - rx - reserve)
+  if (nameRoom > 0) {
+    const titleText = `${ev.name} · ${ev.region}`
+    text(frame, rx, y0, truncate(titleText, nameRoom), PREVIEW_NAME_STYLE, rect)
+  }
+  if (reserve > 0) {
+    text(frame, rightEdge - 1 - metricW, y0, metricStr, metricStyle, rect)
+  }
+
+  // Preview Row 2: Exact coordinates · Altitude · Detail
+  if (rect.rows >= 2) {
+    const coordText = formatPreviewCoords(ev.lat, ev.lon)
+    const cx = text(frame, rect.x + 1, y1, coordText, PREVIEW_COORD_STYLE, rect)
+    const restRoom = Math.max(0, rightEdge - 1 - cx)
+    if (restRoom > 2) {
+      const restText = ` · ALT ${formatPreviewAlt(ev.altKm)} · ${ev.detail}`
+      text(frame, cx, y1, truncate(restText, restRoom), PREVIEW_META_STYLE, rect)
+    }
+  }
+}
+
 export function createCommandPalette(): CommandPalette {
   let filter = createFilter()
   let lastSig = ""
@@ -417,14 +580,18 @@ export function createCommandPalette(): CommandPalette {
       highlightedValue = matchedEntries[nextIdx]!.value
     }
 
+    // Dim the entire underlying dashboard so the Spotlight modal commands 100% focus
+    dimDashboardScrim(frame, rect)
+
+    // Compact Spotlight geometry: 6-row result list + 2-row live target preview footer
     const modalW = Math.min(82, Math.max(24, rect.columns - 6))
-    const modalH = Math.min(20, Math.max(8, rect.rows - 4))
+    const modalH = Math.min(14, Math.max(8, rect.rows - 4))
     const modalRect = center(rect, modalW, modalH)
 
-    // 1-cell dark obsidian backdrop margin so underlying pane text never touches modal borders
-    const backdropX = Math.max(rect.x, modalRect.x - 1)
+    // Generous dark obsidian scrim margin around the centered modal
+    const backdropX = Math.max(rect.x, modalRect.x - 2)
     const backdropY = Math.max(rect.y, modalRect.y - 1)
-    const backdropRight = Math.min(rect.x + rect.columns, modalRect.x + modalRect.columns + 1)
+    const backdropRight = Math.min(rect.x + rect.columns, modalRect.x + modalRect.columns + 2)
     const backdropBottom = Math.min(rect.y + rect.rows, modalRect.y + modalRect.rows + 1)
     const backdropRect: Rect = {
       x: backdropX,
@@ -567,8 +734,12 @@ export function createCommandPalette(): CommandPalette {
             return
           }
 
-          const showFooter = maxY - y >= 3
-          const listRows = Math.max(1, maxY - y - (showFooter ? 1 : 0))
+          const availRows = Math.max(1, maxY - y)
+          const previewRows = availRows >= 6 ? 2 : availRows >= 4 ? 1 : 0
+          const showPreviewRule = previewRows > 0 && availRows >= 7
+          const showFooter = availRows >= 5
+          const reservedBottom = previewRows + (showPreviewRule ? 1 : 0) + (showFooter ? 1 : 0)
+          const listRows = Math.min(8, Math.max(1, availRows - reservedBottom))
           const listRect: Rect = { x: inner.x, y, columns: inner.columns, rows: listRows }
 
           // 3. Fuzzy Results Listbox
@@ -762,7 +933,28 @@ export function createCommandPalette(): CommandPalette {
 
           y += listRows
 
-          // 4. Footer hint row
+          // 4. 2-row Live Selected-Target Preview footer
+          if (showPreviewRule && y < maxY) {
+            text(frame, inner.x, y, "─".repeat(inner.columns), RULE_STYLE, inner)
+            y += 1
+          }
+          if (previewRows > 0 && y < maxY) {
+            const actualPreviewRows = Math.min(previewRows, maxY - y - (showFooter ? 1 : 0))
+            if (actualPreviewRows > 0) {
+              const selectedEntry =
+                entryByValue.get(highlightedValue) ?? matchedEntries[0] ?? null
+              drawTargetPreview(
+                frame,
+                { x: inner.x, y, columns: inner.columns, rows: actualPreviewRows },
+                selectedEntry,
+                trimmedQuery,
+                state,
+              )
+              y += actualPreviewRows
+            }
+          }
+
+          // 5. Footer hint row
           if (showFooter && y < maxY) {
             const hint =
               inner.columns >= 58

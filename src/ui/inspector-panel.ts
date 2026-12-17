@@ -53,11 +53,14 @@ const SPARK_FRAME_STYLE: StyleInput = { fg: "#334155", bg: "#0a1019" }
 const SPARK_BG_STYLE: StyleInput = { bg: "#0f1927" }
 const CHART_KP_STYLE: StyleInput = { fg: "#22d3ee", bg: "#0a1019" }
 const CHART_KP_LEGEND: StyleInput = { fg: "#22d3ee", bg: "#0a1019", bold: true }
+const CHART_STORM_STYLE: StyleInput = { fg: "#fb923c", bg: "#0a1019" }
+const CHART_STORM_LEGEND: StyleInput = { fg: "#fb923c", bg: "#0a1019", bold: true }
 const STATS_VAL_STYLE: StyleInput = { fg: "#e2e8f0", bg: "#0a1019", bold: true }
 const STATS_QUAKE_STYLE: StyleInput = { fg: "#ff4d5a", bg: "#0a1019", bold: true }
 const STATS_HAZARD_STYLE: StyleInput = { fg: "#fb923c", bg: "#0a1019", bold: true }
 const STATS_CYAN_STYLE: StyleInput = { fg: "#22d3ee", bg: "#0a1019", bold: true }
 const STATS_EMERALD_STYLE: StyleInput = { fg: "#34d399", bg: "#0a1019", bold: true }
+const FEED_STALE_STYLE: StyleInput = { fg: "#f59e0b", bg: "#0a1019", bold: true }
 const KP_QUIET_STYLE: StyleInput = { fg: "#34d399", bg: "#0a1019", bold: true }
 const KP_ACTIVE_STYLE: StyleInput = { fg: "#f59e0b", bg: "#0a1019", bold: true }
 const KP_STORM_STYLE: StyleInput = { fg: "#fb923c", bg: "#0a1019", bold: true }
@@ -77,8 +80,14 @@ const COMPACT_INSPECTOR_TABS: readonly ListboxItem[] = [
 
 const liveChart = createChart()
 
-function formatChartAxis(value: number): string {
-  return value.toFixed(1)
+function formatKpAxis(value: number): string {
+  return `${value.toFixed(0)}Kp`
+}
+
+function formatStormValue(value: number): string {
+  return Math.abs(value - Math.round(value)) < 0.05
+    ? String(Math.round(value))
+    : value.toFixed(1)
 }
 
 function isInspectorTab(value: string): value is InspectorTab {
@@ -118,14 +127,61 @@ function formatCommas(value: number): string {
   return out
 }
 
-function formatHistoryStat(target: GlobeEvent, value: number): string {
-  if (target.category === "cable") {
-    return value >= 1000 ? `${(value / 1000).toFixed(0)}T` : `${Math.round(value)}`
+function resolveMetricUnit(target: GlobeEvent): string {
+  if (target.metricUnit && target.metricUnit.length > 0) {
+    return target.metricUnit
   }
   if (target.category === "flight") {
-    return `${Math.round(value)}`
+    return "kt"
   }
-  return value.toFixed(1)
+  if (target.category === "quake") {
+    return "Mw"
+  }
+  if (target.category === "orbit") {
+    return "km/s"
+  }
+  if (target.category === "cable") {
+    return "Tbps"
+  }
+  if (target.category === "hazard") {
+    return target.metricLabel.includes("kt") ? "kt" : ""
+  }
+  return ""
+}
+
+function formatHistoryStat(target: GlobeEvent, value: number): string {
+  const unit = resolveMetricUnit(target)
+  if (target.category === "cable") {
+    if (value >= 1000) {
+      return `${(value / 1000).toFixed(0)}Tbps`
+    }
+    return `${Math.round(value)}${unit || "Tbps"}`
+  }
+  if (target.category === "flight") {
+    return `${Math.round(value)}${unit || "kt"}`
+  }
+  if (target.category === "quake") {
+    return unit === "Mw" ? `M${value.toFixed(1)}` : `${value.toFixed(1)}${unit}`
+  }
+  if (target.category === "orbit") {
+    const kms = unit === "km/s" && value > 20 ? value / 10 : value
+    return `${kms.toFixed(2)}${unit || "km/s"}`
+  }
+  if (unit === "kt") {
+    return `${Math.round(value)}kt`
+  }
+  return unit.length > 0 ? `${value.toFixed(1)}${unit}` : value.toFixed(1)
+}
+
+function getTargetSparklineValues(target: GlobeEvent): number[] {
+  if (target.trackPoints && target.trackPoints.length >= 2) {
+    const out: number[] = []
+    for (let i = 0; i < target.trackPoints.length; i++) {
+      out.push(target.trackPoints[i]!.value)
+    }
+    return out
+  }
+  return target.history
 }
 
 function resampleHistory(values: readonly number[], targetCols: number): number[] {
@@ -193,43 +249,6 @@ function historyBounds(values: readonly number[]): {
   }
 }
 
-function normalizeHistoryToTen(target: GlobeEvent): number[] {
-  const values = target.history
-  if (values.length === 0) {
-    const flat = 1 + normalizeSeverity(target) * 8
-    return [flat, flat]
-  }
-  let min = values[0] ?? 0
-  let max = min
-  for (let i = 1; i < values.length; i++) {
-    const v = values[i] ?? min
-    if (v < min) {
-      min = v
-    }
-    if (v > max) {
-      max = v
-    }
-  }
-  const span = max - min
-  const out: number[] = []
-  if (span <= 1e-6) {
-    const level = 1.5 + normalizeSeverity(target) * 7
-    const count = Math.max(2, values.length)
-    for (let i = 0; i < count; i++) {
-      out.push(level)
-    }
-    return out
-  }
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i] ?? min
-    out.push(1.2 + ((v - min) / span) * 7.6)
-  }
-  if (out.length === 1) {
-    out.push(out[0] ?? 5)
-  }
-  return out
-}
-
 function buildKpSeries(state: EarthOpsState): number[] {
   const raw = state.liveFeeds.kpHistory
   if (raw.length >= 2) {
@@ -237,11 +256,11 @@ function buildKpSeries(state: EarthOpsState): number[] {
     const out: number[] = []
     for (let i = start; i < raw.length; i++) {
       const v = raw[i] ?? state.liveFeeds.kpIndex
-      out.push(Math.max(0, Math.min(9.5, v)))
+      out.push(Math.max(0, Math.min(9.0, v)))
     }
     return out
   }
-  const kp = Math.max(0, Math.min(9.5, state.liveFeeds.kpIndex))
+  const kp = Math.max(0, Math.min(9.0, state.liveFeeds.kpIndex))
   return [kp, kp]
 }
 
@@ -553,7 +572,8 @@ function drawTelemetryTab(
   const norm = normalizeSeverity(target)
   const pctStr = ` ${Math.round(norm * 100)}%`
   const pctW = widthOf(pctStr)
-  const stats = historyBounds(target.history)
+  const sparkValues = getTargetSparklineValues(target)
+  const stats = historyBounds(sparkValues)
 
   if (maxY - y >= 2 && inner.columns >= 34) {
     const rowsLeft = maxY - y
@@ -589,7 +609,7 @@ function drawTelemetryTab(
         readout = shortReadout
       }
 
-      const wave = resampleHistory(target.history, sparkCols)
+      const wave = resampleHistory(sparkValues, sparkCols)
       text(frame, afterLabelX, y, "▕", SPARK_FRAME_STYLE, inner)
       const sparkRect: Rect = {
         x: afterLabelX + 1,
@@ -638,7 +658,7 @@ function drawTelemetryTab(
       const sparkTag = "SIG "
       const sparkTagW = widthOf(sparkTag)
       const sparkCols = Math.min(14, Math.max(8, Math.floor(inner.columns * 0.3)))
-      const wave = resampleHistory(target.history, sparkCols)
+      const wave = resampleHistory(sparkValues, sparkCols)
       text(frame, inner.x, y, sparkTag, LABEL_STYLE, inner)
       text(frame, inner.x + sparkTagW, y, "▕", SPARK_FRAME_STYLE, inner)
       const sparkRect: Rect = {
@@ -674,7 +694,7 @@ function drawTelemetryTab(
     }
   } else if (y < maxY) {
     const sparkCols = Math.min(16, Math.max(4, inner.columns - 6))
-    const wave = resampleHistory(target.history, sparkCols)
+    const wave = resampleHistory(sparkValues, sparkCols)
     text(frame, inner.x, y, "SIG ▕", LABEL_STYLE, inner)
     const sparkRect: Rect = { x: inner.x + 5, y, columns: sparkCols, rows: 1 }
     paint(frame, sparkRect, SPARK_BG_STYLE)
@@ -860,46 +880,113 @@ function drawChartTab(
     return
   }
 
-  const catColor = CATEGORY_COLOR[target.category]
-  const targetLegendStyle: StyleInput = { fg: catColor, bg: "#0a1019", bold: true }
-  const targetSeriesStyle: StyleInput = { fg: catColor, bg: "#0a1019" }
+  const hasTrackObs = target.trackPoints !== undefined && target.trackPoints.length >= 2
 
-  // 1. Top mini-legend row
-  const fullTargetLegend = `━━ ${CATEGORY_BADGE[target.category]} SIGNAL`
-  const fullKpLegend = "  ━━ NOAA Kp INDEX"
-  const compactTargetLegend = "━━ TGT"
-  const compactKpLegend = " ━━ Kp"
-  const useFullLegend =
-    widthOf(fullTargetLegend) + widthOf(fullKpLegend) <= inner.columns
+  if (hasTrackObs) {
+    const pts = target.trackPoints!
+    const unit = target.metricUnit && target.metricUnit.length > 0 ? target.metricUnit : "kt"
+    const values: number[] = []
+    let minVal = pts[0]!.value
+    let peakVal = minVal
+    for (let i = 0; i < pts.length; i++) {
+      const v = pts[i]!.value
+      values.push(v)
+      if (v < minVal) {
+        minVal = v
+      }
+      if (v > peakVal) {
+        peakVal = v
+      }
+    }
+    const firstVal = pts[0]!.value
+    const lastPt = pts[pts.length - 1]!
+    const lastVal = lastPt.value
+    const lastTimeUtc = lastPt.timeUtc
 
-  let lx = text(
-    frame,
-    inner.x,
-    y,
-    useFullLegend ? fullTargetLegend : compactTargetLegend,
-    targetLegendStyle,
-    inner,
-  )
-  lx = text(
-    frame,
-    lx,
-    y,
-    useFullLegend ? fullKpLegend : compactKpLegend,
-    CHART_KP_LEGEND,
-    inner,
-  )
+    // 1. Authentic Storm Track Intensity title row
+    const fullTitle = `━━ STORM TRACK INTENSITY (${pts.length} OBS · ${unit})`
+    const shortTitle = `━━ STORM (${pts.length} OBS · ${unit})`
+    const titleStr = widthOf(fullTitle) <= inner.columns ? fullTitle : shortTitle
+    const lx = text(frame, inner.x, y, truncate(titleStr, inner.columns), CHART_STORM_LEGEND, inner)
+    const rightTag = target.code
+    const rightTagW = widthOf(rightTag)
+    if (inner.x + inner.columns - lx >= rightTagW + 2) {
+      text(frame, inner.x + inner.columns - rightTagW, y, rightTag, CODE_STYLE, inner)
+    }
+    y += 1
+    if (y >= maxY) {
+      return
+    }
 
-  const rightTag = target.code
-  const rightTagW = widthOf(rightTag)
-  if (inner.x + inner.columns - lx >= rightTagW + 2) {
-    text(frame, inner.x + inner.columns - rightTagW, y, rightTag, CODE_STYLE, inner)
+    // 2. Single-axis real storm intensity Braille chart (orange #fb923c, real units)
+    const hasFooter = maxY - y >= 2
+    const chartRows = Math.max(1, maxY - y - (hasFooter ? 1 : 0))
+    const chartRect: Rect = {
+      x: inner.x,
+      y,
+      columns: inner.columns,
+      rows: chartRows,
+    }
+
+    const span = peakVal - minVal
+    const pad = span > 1e-6 ? span * 0.15 : Math.max(5, Math.abs(peakVal) * 0.15)
+    const axisMin = Math.max(0, Math.floor(minVal - pad))
+    let axisMax = Math.ceil(peakVal + pad)
+    if (axisMax <= axisMin) {
+      axisMax = axisMin + 10
+    }
+
+    if (chartRect.columns >= 6 && chartRect.rows >= 1) {
+      liveChart.draw(frame, chartRect, {
+        series: [{ values, style: CHART_STORM_STYLE }],
+        min: axisMin,
+        max: axisMax,
+        format: (v: number): string => `${Math.round(v)}${unit}`,
+      })
+    }
+    y += chartRows
+
+    // 3. Bottom observed intensity summary row
+    if (hasFooter && y < maxY) {
+      const fStr = formatStormValue(firstVal)
+      const lStr = formatStormValue(lastVal)
+      const pStr = formatStormValue(peakVal)
+      const fullSummary = `FIRST ${fStr}${unit} → NOW ${lStr}${unit} · PEAK ${pStr}${unit} · LAST ${lastTimeUtc}`
+      const shortSummary = `${fStr}→${lStr}${unit} · PK ${pStr}${unit} · ${lastTimeUtc}`
+      const chosen =
+        widthOf(fullSummary) <= inner.columns
+          ? fullSummary
+          : truncate(shortSummary, inner.columns)
+      text(frame, inner.x, y, chosen, DETAIL_META_STYLE, inner)
+    }
+    return
   }
+
+  // Otherwise: genuine 72-hour NOAA SWPC Geomagnetic Kp Curve ONLY (0..9 Kp, cyan #22d3ee)
+  const kpSeries = buildKpSeries(state)
+  let minKp = kpSeries[0] ?? state.liveFeeds.kpIndex
+  let peakKp = minKp
+  for (let i = 1; i < kpSeries.length; i++) {
+    const v = kpSeries[i] ?? minKp
+    if (v < minKp) {
+      minKp = v
+    }
+    if (v > peakKp) {
+      peakKp = v
+    }
+  }
+
+  // 1. Authentic NOAA SWPC Kp title row
+  const fullTitle = `━━ NOAA SWPC 72H GEOMAGNETIC Kp (${kpSeries.length} × 3H OBS)`
+  const shortTitle = `━━ NOAA 72H Kp (${kpSeries.length}×3H)`
+  const titleStr = widthOf(fullTitle) <= inner.columns ? fullTitle : shortTitle
+  text(frame, inner.x, y, truncate(titleStr, inner.columns), CHART_KP_LEGEND, inner)
   y += 1
   if (y >= maxY) {
     return
   }
 
-  // 2. Multi-series 2x4 Braille dot-matrix line chart (target normalized 0..10 + real NOAA 72h Kp 0..9)
+  // 2. Single-axis NOAA SWPC Kp Braille line chart (0..9 Kp)
   const hasFooter = maxY - y >= 2
   const chartRows = Math.max(1, maxY - y - (hasFooter ? 1 : 0))
   const chartRect: Rect = {
@@ -909,32 +996,24 @@ function drawChartTab(
     rows: chartRows,
   }
 
-  const targetNorm = normalizeHistoryToTen(target)
-  const kpSeries = buildKpSeries(state)
-
   if (chartRect.columns >= 6 && chartRect.rows >= 1) {
     liveChart.draw(frame, chartRect, {
-      series: [
-        { values: targetNorm, style: targetSeriesStyle },
-        { values: kpSeries, style: CHART_KP_STYLE },
-      ],
+      series: [{ values: kpSeries, style: CHART_KP_STYLE }],
       min: 0,
-      max: 10,
-      format: formatChartAxis,
+      max: 9,
+      format: formatKpAxis,
     })
   }
   y += chartRows
 
-  // 3. Bottom summary row: NOAA Kp + Target CUR/PEAK
+  // 3. Bottom NOAA SWPC summary row
   if (hasFooter && y < maxY) {
     const feeds = state.liveFeeds
-    const kpStr = feeds.kpIndex.toFixed(1)
+    const curKp = feeds.kpIndex.toFixed(1)
     const kpLabel = feeds.kpLabel || "QUIET"
-    const stats = historyBounds(target.history)
-    const curStr = formatHistoryStat(target, stats.latest)
-    const peakStr = formatHistoryStat(target, stats.max)
-    const fullSummary = `NOAA Kp ${kpStr} (${kpLabel}) · TARGET CUR ${curStr} · PEAK ${peakStr}`
-    const shortSummary = `Kp ${kpStr} (${kpLabel}) · CUR ${curStr} · PK ${peakStr}`
+    const sourceLabel = feeds.noaaLive ? "LIVE NOAA" : "SIM NOAA"
+    const fullSummary = `MIN ${minKp.toFixed(1)} · CUR ${curKp} (${kpLabel}) · PEAK ${peakKp.toFixed(1)} Kp · ${sourceLabel}`
+    const shortSummary = `MIN ${minKp.toFixed(1)} · CUR ${curKp} (${kpLabel}) · PK ${peakKp.toFixed(1)} Kp`
     const chosen =
       widthOf(fullSummary) <= inner.columns
         ? fullSummary
@@ -959,21 +1038,66 @@ function drawStatsTab(
   const kpStr = feeds.kpIndex.toFixed(1)
   const kpLabel = feeds.kpLabel || "QUIET"
   const kpStyle = kpSeverityStyle(feeds.kpIndex)
+  const totalFeeds = feeds.feedsTotal > 0 ? feeds.feedsTotal : 5
+  const okFeeds = Math.max(0, Math.min(totalFeeds, feeds.feedsOk))
+  const syncTag =
+    okFeeds > 0 && feeds.lastSyncUtc.length > 0 && feeds.lastSyncUtc !== "--:--:--"
+      ? feeds.lastSyncUtc
+      : "SIMULATED"
 
-  // 1. Live Feeds Summary Row
-  const feedsPrefix = "FEEDS: "
-  const fx = text(frame, inner.x, y, feedsPrefix, LABEL_STYLE, inner)
-  const feedsBody = `USGS ${feeds.usgsCount} · NASA ${feeds.nasaCount} · ADS-B ${feeds.adsbCount} · ISS ${feeds.issLive ? "LIVE" : "SIM"} · NOAA Kp ${kpStr}`
-  const feedsRoom = Math.max(0, inner.x + inner.columns - fx)
-  if (feedsRoom > 0) {
-    text(frame, fx, y, truncate(feedsBody, feedsRoom), STATS_EMERALD_STYLE, inner)
+  // 1. Explicit per-feed provenance row (emerald ✓ for live, amber ✕ for stale/unavailable)
+  const feedsPrefix = "FEEDS "
+  let fx = text(frame, inner.x, y, feedsPrefix, LABEL_STYLE, inner)
+  const providers: readonly { name: string; live: boolean }[] = [
+    { name: "USGS", live: feeds.usgsLive },
+    { name: "NASA", live: feeds.nasaLive },
+    { name: "ADSB", live: feeds.adsbLive },
+    { name: "ISS", live: feeds.issLive },
+    { name: "NOAA", live: feeds.noaaLive },
+  ]
+  for (let i = 0; i < providers.length; i++) {
+    const prov = providers[i]!
+    const tok = `${prov.name}${prov.live ? "✓" : "✕"}`
+    const tokStyle = prov.live ? STATS_EMERALD_STYLE : FEED_STALE_STYLE
+    if (i > 0 && fx + 1 < inner.x + inner.columns) {
+      fx = text(frame, fx, y, " ", BG_PANEL, inner)
+    }
+    if (fx >= inner.x + inner.columns) {
+      break
+    }
+    fx = text(frame, fx, y, tok, tokStyle, inner)
+  }
+  const ratioStr = ` (${okFeeds}/${totalFeeds})`
+  if (fx + widthOf(ratioStr) <= inner.x + inner.columns) {
+    const ratioStyle =
+      okFeeds === totalFeeds
+        ? STATS_EMERALD_STYLE
+        : okFeeds > 0
+          ? FEED_STALE_STYLE
+          : EMPTY_STYLE
+    text(frame, fx, y, ratioStr, ratioStyle, inner)
   }
   y += 1
   if (y >= maxY) {
     return
   }
 
-  // 2. Strongest Quake Row
+  // 2. Exact Live Counts & Real UTC Sync Row (when vertical space allows)
+  if (maxY - y >= 6) {
+    const cPrefix = "COUNTS  "
+    const cx = text(frame, inner.x, y, cPrefix, LABEL_STYLE, inner)
+    const cRoom = Math.max(0, inner.x + inner.columns - cx)
+    if (cRoom > 0) {
+      const countsBody = `USGS ${feeds.usgsCount} · NASA ${feeds.nasaCount} · ADS-B ${feeds.adsbCount} · Kp ${kpStr} · SYNC ${syncTag}`
+      text(frame, cx, y, truncate(countsBody, cRoom), STATS_VAL_STYLE, inner)
+    }
+    y += 1
+    if (y >= maxY) {
+      return
+    }
+  }
+
+  // 3. Strongest Quake Row
   const topQuake = findStrongestByCategory(state.events, "quake")
   const qPrefix = "STRONGEST QUAKE  "
   const qx = text(frame, inner.x, y, qPrefix, LABEL_STYLE, inner)
@@ -991,7 +1115,7 @@ function drawStatsTab(
     return
   }
 
-  // 3. Top NASA Hazard Row
+  // 4. Top NASA Hazard Row
   const topHazard = findStrongestByCategory(state.events, "hazard")
   const hPrefix = "TOP NASA HAZARD  "
   const hx = text(frame, inner.x, y, hPrefix, LABEL_STYLE, inner)
@@ -1007,7 +1131,7 @@ function drawStatsTab(
     return
   }
 
-  // 4. Archive Index & MCP Agent Calls
+  // 5. Archive Index & MCP Agent Calls
   const archiveTotal = Math.max(state.logLines.length, state.totalIngested)
   const rowsLeft = maxY - y
   if (rowsLeft >= 3) {
@@ -1025,25 +1149,24 @@ function drawStatsTab(
       const mx = text(frame, inner.x, y, mPrefix, LABEL_STYLE, inner)
       const mRoom = Math.max(0, inner.x + inner.columns - mx)
       if (mRoom > 0) {
-        const syncTag = feeds.lastSyncUtc.length > 0 ? feeds.lastSyncUtc : "SIMULATED"
         const mText = `${state.agentActionsCount} · SYNC ${syncTag}`
         text(frame, mx, y, truncate(mText, mRoom), STATS_CYAN_STYLE, inner)
       }
       y += 1
     }
   } else if (rowsLeft >= 2) {
-    const combined = `ARCHIVE INDEX: ${formatCommas(archiveTotal)} rows · MCP AGENT CALLS: ${state.agentActionsCount}`
+    const combined = `ARCHIVE: ${formatCommas(archiveTotal)} rows · MCP: ${state.agentActionsCount} · SYNC ${syncTag}`
     text(frame, inner.x, y, truncate(combined, inner.columns), STATS_VAL_STYLE, inner)
     y += 1
   }
 
-  // 5. Optional subtle divider before Geomagnetic Storm Meter when tall
+  // 6. Optional subtle divider before Geomagnetic Storm Meter when tall
   if (maxY - y >= 2) {
     text(frame, inner.x, y, "┄".repeat(inner.columns), RULE_STYLE, inner)
     y += 1
   }
 
-  // 6. Live Geomagnetic Storm Scale Meter (Kp / 9.0)
+  // 7. Live Geomagnetic Storm Scale Meter (Kp / 9.0)
   if (y < maxY) {
     const meterLabel = inner.columns >= 36 ? "GEOMAG STORM  " : "Kp "
     const meterLabelW = widthOf(meterLabel)

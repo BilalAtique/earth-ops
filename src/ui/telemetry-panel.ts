@@ -150,10 +150,10 @@ function formatEventBody(ev: GlobeEvent): string {
 
 export function createTelemetryPanel(): TelemetryPanel {
   const filter = createFilter()
-  let lastQuery = ""
-  let lastLen = -1
-  let lastFilterMs = 0.4
-  let scanAccumMs = 0
+  let activeQueryKey = ""
+  let lastEffectiveQuery = "\0__uninitialized__"
+  let accumulatedFilterMs = 0
+  let queryCompleted = false
 
   function draw(
     frame: Frame,
@@ -166,31 +166,40 @@ export function createTelemetryPanel(): TelemetryPanel {
       return
     }
 
-    // Update incremental 100k+ filter every frame with a 6ms budget
+    // Update incremental 100k+ filter every frame with a 6ms budget and measure honest full-query duration
     const trimmed = state.searchQuery.trim()
     const effectiveQuery =
       trimmed.length > 0 ? trimmed : state.category === "all" ? "" : state.category
+    const queryKey = `${state.category}\0${state.searchQuery}`
 
-    if (effectiveQuery !== lastQuery) {
-      lastQuery = effectiveQuery
-      scanAccumMs = 0
+    if (queryKey !== activeQueryKey) {
+      activeQueryKey = queryKey
     }
 
-    const t0 = performance.now()
-    const changed = filter.update(state.logLines, effectiveQuery, 6)
-    const elapsed = performance.now() - t0
+    if (effectiveQuery !== lastEffectiveQuery) {
+      lastEffectiveQuery = effectiveQuery
+      accumulatedFilterMs = 0
+      queryCompleted = false
+      state.filterScanning = true
+    }
 
-    if (changed || !filter.done || state.logLines.length !== lastLen) {
-      scanAccumMs += elapsed
-      lastFilterMs = Math.max(0.1, scanAccumMs)
-      state.lastFilterMs = lastFilterMs
-      if (filter.done) {
-        scanAccumMs = 0
-        lastLen = state.logLines.length
+    if (!queryCompleted) {
+      const t0 = performance.now()
+      filter.update(state.logLines, effectiveQuery, 6)
+      const elapsed = performance.now() - t0
+      accumulatedFilterMs += elapsed
+
+      if (filter.done || filter.scanned >= state.logLines.length) {
+        queryCompleted = true
+        state.filterScanning = false
+        state.lastFilterMs = accumulatedFilterMs
       }
+    } else {
+      // Index newly ingested archive rows without overwriting the completed full-query timing
+      filter.update(state.logLines, effectiveQuery, 6)
     }
 
-    if (!filter.done) {
+    if (!queryCompleted || !filter.done) {
       frame.animate()
     }
 
@@ -285,13 +294,12 @@ export function createTelemetryPanel(): TelemetryPanel {
       return
     }
 
-    // 2. Instant Filter Input + live right-aligned match counter & timing
+    // 2. Instant Filter Input + live right-aligned match counter & honest timing
     const totalRows = state.logLines.length
-    const scanPct =
-      totalRows > 0 ? Math.min(99, Math.floor((filter.scanned * 100) / totalRows)) : 100
-    const statText = filter.done
-      ? `${formatCommas(filter.count)} / ${formatCommas(totalRows)} · ${lastFilterMs.toFixed(1)}ms`
-      : `${formatCommas(filter.count)} / ${formatCommas(totalRows)} · ${scanPct}%`
+    const isScanning = !queryCompleted || state.filterScanning
+    const statText = isScanning
+      ? `${formatCommas(filter.count)} / ${formatCommas(totalRows)} · scanning...`
+      : `${formatCommas(filter.count)} / ${formatCommas(totalRows)} · ${state.lastFilterMs.toFixed(1)}ms`
     const statW = widthOf(statText)
 
     const inputRowRect: Rect = { x: inner.x, y, columns: inner.columns, rows: 1 }
@@ -335,7 +343,7 @@ export function createTelemetryPanel(): TelemetryPanel {
         statX,
         y,
         statText,
-        filter.done ? STAT_STYLE : STAT_SCAN_STYLE,
+        isScanning ? STAT_SCAN_STYLE : STAT_STYLE,
         inputRowRect,
       )
     }
@@ -376,7 +384,7 @@ export function createTelemetryPanel(): TelemetryPanel {
             sx,
             y,
             shownStat,
-            filter.done ? STAT_HDR_STYLE : STAT_SCAN_HDR_STYLE,
+            isScanning ? STAT_SCAN_HDR_STYLE : STAT_HDR_STYLE,
             inner,
           )
         }
@@ -562,7 +570,7 @@ export function createTelemetryPanel(): TelemetryPanel {
         inner.x + inner.columns - csW,
         y,
         compactCount,
-        filter.done ? STAT_HDR_STYLE : STAT_SCAN_HDR_STYLE,
+        isScanning ? STAT_SCAN_HDR_STYLE : STAT_HDR_STYLE,
         inner,
       )
     }
